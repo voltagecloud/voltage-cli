@@ -43,16 +43,19 @@ IDs are positional, or passed as `--id ID`; enclosing scope uses flags. Paths ar
 | Command | Method | Path | Query flags |
 |---|---|---|---|
 | `voltage assets list` | GET | `/organizations/{organization_id}/assets` | `--network` |
-| `voltage wallets list` | GET | `/organizations/{organization_id}/wallets` | `--env`, `--inactive` |
+| `voltage wallets list` | GET | `/organizations/{organization_id}/wallets` | `--env`, `--inactive`, `--pagination`, `--cursor`, `--limit`, `--sort-key`, `--sort-order`, `--network`, `--line-of-credit-ids` |
 | `voltage wallets create` | POST | `/organizations/{organization_id}/wallets` |  |
 | `voltage wallets get WALLET_ID` | GET | `/organizations/{organization_id}/wallets/{wallet_id}` |  |
 | `voltage wallets delete WALLET_ID` | DELETE | `/organizations/{organization_id}/wallets/{wallet_id}` |  |
 | `voltage wallets update WALLET_ID` | PATCH | `/organizations/{organization_id}/wallets/{wallet_id}` |  |
+| `voltage wallets summary` | GET | `/organizations/{organization_id}/wallets/summary` |  |
 | `voltage wallets ledger list WALLET_ID` | GET | `/organizations/{organization_id}/wallets/{wallet_id}/ledger` | `--offset`, `--limit`, `--payment-id`, `--event-type`, `--start-date`, `--end-date`, `--sort-key`, `--sort-order` |
 | `voltage wallets policies get WALLET_ID` | GET | `/organizations/{organization_id}/wallets/{wallet_id}/policies` |  |
 | `voltage wallets policies update WALLET_ID` | PATCH | `/organizations/{organization_id}/wallets/{wallet_id}/policies` |  |
 | `voltage payments list` | GET | `/organizations/{organization_id}/environments/{environment_id}/payments` | `--offset`, `--limit`, `--cursor`, `--pagination`, `--wallet`, `--credit-line`, `--payment-category`, `--check-only`, `--metadata`, `--statuses`, `--sort-key`, `--sort-order`, `--kind`, `--direction`, `--end-date`, `--start-date` |
 | `voltage payments create` | POST | `/organizations/{organization_id}/environments/{environment_id}/payments` |  |
+| `voltage payments settle PAYMENT_ID` | POST | `/organizations/{organization_id}/environments/{environment_id}/payments/{payment_id}/settle` |  |
+| `voltage payments cancel PAYMENT_ID` | POST | `/organizations/{organization_id}/environments/{environment_id}/payments/{payment_id}/cancel` |  |
 | `voltage treasury movements create` | POST | `/organizations/{organization_id}/environments/{environment_id}/treasury_movements` |  |
 | `voltage payments check` | POST | `/organizations/{organization_id}/environments/{environment_id}/payments/check` |  |
 | `voltage payments summary` | GET | `/organizations/{organization_id}/environments/{environment_id}/payments/summary` | `--credit-line`, `--include-inactive`, `--metadata`, `--statuses`, `--kind`, `--direction`, `--end-date`, `--start-date` |

@@ -616,6 +616,9 @@ pub struct PaymentFlags {
     /// Receive kind; onchain and bip21 need the on_chain and bip21 features enabled by Voltage
     #[arg(long, value_enum)]
     pub kind: Option<ReceiveKind>,
+    /// SHA-256 payment hash (64 hex digits) for bolt11hold. Never pass the preimage
+    #[arg(long)]
+    pub payment_hash: Option<String>,
     /// Exact decimal amount, in --unit
     #[arg(long)]
     pub amount: Option<String>,
@@ -1289,7 +1292,7 @@ fn friendly_requirements(id: OperationId, command_name: &str) -> Option<&'static
             "Pass --wallet and exactly one of --invoice or --address; on-chain sends also need --amount. Without --currency, the wallet's currency is read. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit. --max-fee is in msats unless --fee-unit is set.",
         ),
         (OperationId::CreatePayment, "receive") => Some(
-            "Pass --wallet and --kind. Without --currency, the wallet's currency is read, and --unit must be in it. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit.",
+            "Pass --wallet and --kind. A bolt11hold receive requires an enabled credit line, --amount and --payment-hash. Without --currency, the wallet's currency is read, and --unit must be in it. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit.",
         ),
         (OperationId::CreateWallet, "create") => Some(
             "Select one environment with --env or --profile, then pass --name, --credit-line, --network, and --limit.",
@@ -1317,6 +1320,10 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
   # Show the invoice as a QR code and wait until it is paid
   voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --qr --wait completed --execute"
         }
+        (OperationId::SettlePayment, _) => "  # Submit an operation_id and encrypted compact JWE payload
+  voltage payments settle PAYMENT_ID --profile staging --data @settle.json --execute",
+        (OperationId::CancelPayment, _) => "  # Cancel a hold with a fresh operation_id
+  voltage payments cancel PAYMENT_ID --profile staging --data @cancel.json --execute",
         (OperationId::CreatePayment, _) => {
             "  # Send a complete payment request body from a file
   voltage payments create --profile prod --data @payment.json --execute"
@@ -1724,8 +1731,7 @@ mod tests {
 
     #[test]
     fn all_is_accepted_by_every_list_and_pages_only_a_paginated_one() {
-        // `wallets list` returns every wallet at once, so `--all` changes nothing.
-        assert!(!api(&["wallets", "list", "--all"]).all);
+        assert!(api(&["wallets", "list", "--all"]).all);
         assert!(!api(&["webhooks", "list", "--all"]).all);
         assert!(api(&["payments", "list", "--all"]).all);
         // A command that is not a list still rejects it.
