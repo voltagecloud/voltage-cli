@@ -637,7 +637,7 @@ pub struct PaymentFlags {
     /// Payment description
     #[arg(long)]
     pub description: Option<String>,
-    /// Receive expiration in seconds
+    /// Receive expiration in seconds. For bolt11hold, 1–7200, default 600 from issuance
     #[arg(long)]
     pub expiration: Option<u64>,
     /// KEY=VALUE, repeatable
@@ -747,6 +747,7 @@ pub struct ApiInvocation {
     /// `payments send` or `payments receive`, which build friendly bodies for `create_payment`.
     pub alias: Option<PaymentDirection>,
     pub resource_id: Option<Uuid>,
+    pub hold_scope: Option<String>,
     pub filters: Vec<Filter>,
     pub query: Vec<QueryOverride>,
     pub all: bool,
@@ -994,6 +995,7 @@ fn api_invocation(
         operation,
         alias,
         resource_id: target_id(operation, target, m)?,
+        hold_scope: m.try_get_one::<String>("scope").ok().flatten().cloned(),
         filters,
         query: query.query,
         all: pagination.is_some_and(|flags| flags.all),
@@ -1218,6 +1220,15 @@ fn endpoint(mut cmd: ClapCommand, operation: &Operation, about: String) -> ClapC
     {
         cmd = cmd.arg(filter_arg(parameter));
     }
+    if let Some(scope) = operation.parameters.iter().find(|p| p.name == "scope") {
+        cmd = cmd.arg(
+            Arg::new("scope")
+                .long("scope")
+                .required(true)
+                .help("Which resource the ID identifies")
+                .value_parser(PossibleValuesParser::new(scope.values.clone())),
+        );
+    }
     cmd = QueryFlags::augment_args(cmd);
     if operation.method != Method::Get {
         cmd = ExecuteFlags::augment_args(cmd);
@@ -1271,6 +1282,9 @@ fn group_about(path: &[String]) -> &'static str {
         ["checkout", "streams"] => "Create credentials for checkout event streams",
         ["credit-lines"] => "Inspect and manage lines of credit",
         ["payments"] => "Create, inspect, and summarize payments",
+        ["payments", "hold-settings"] => {
+            "Inspect or change hold creation on a wallet or credit line"
+        }
         ["quotes"] => "Create and inspect currency conversion quotes",
         ["treasury"] => "Move funds between treasury accounts",
         ["treasury", "movements"] => "Create treasury movements",
@@ -1292,7 +1306,7 @@ fn friendly_requirements(id: OperationId, command_name: &str) -> Option<&'static
             "Pass --wallet and exactly one of --invoice or --address; on-chain sends also need --amount. Without --currency, the wallet's currency is read. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit. --max-fee is in msats unless --fee-unit is set.",
         ),
         (OperationId::CreatePayment, "receive") => Some(
-            "Pass --wallet and --kind. A bolt11hold receive requires an enabled credit line, --amount and --payment-hash. Without --currency, the wallet's currency is read, and --unit must be in it. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit.",
+            "Pass --wallet and --kind. A bolt11hold receive requires --amount and --payment-hash. Wallet, credit line and organization restrictions apply. Quotes may shorten the invoice lifetime. Without --currency, the wallet's currency is read, and --unit must be in it. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit.",
         ),
         (OperationId::CreateWallet, "create") => Some(
             "Select one environment with --env or --profile, then pass --name, --credit-line, --network, and --limit.",
@@ -1320,6 +1334,8 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
   # Show the invoice as a QR code and wait until it is paid
   voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --qr --wait completed --execute"
         }
+        (OperationId::SetHoldInvoicePreference, _) => "  # Send a preference file containing {\"enabled\":false} to opt out
+  voltage payments hold-settings set WALLET_ID --scope wallet --profile staging --data @preference.json --execute",
         (OperationId::SettlePayment, _) => "  # Submit an operation_id and encrypted compact JWE payload
   voltage payments settle PAYMENT_ID --profile staging --data @settle.json --execute",
         (OperationId::CancelPayment, _) => "  # Cancel a hold with a fresh operation_id
@@ -1360,9 +1376,9 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
   voltage wallets delete WALLET_ID --profile prod --execute"
         }
         (OperationId::UpdateWalletPolicies, _) => {
-            "  # Save only the current policies, not the output envelope, edit them, and send them back
-  voltage wallets policies get WALLET_ID --profile prod --json | jq .data > policies.json
-  voltage wallets policies update WALLET_ID --profile prod --data @policies.json --execute"
+            "  # Set a hold limit in policies.json with {\"max_active_hold_invoices\":80}
+  # Use 1–100, or null to restore the default of 64. The shared issuer cap still applies.
+  voltage wallets policies update WALLET_ID --profile staging --data @policies.json --execute"
         }
         (OperationId::UpdateSandboxLineOfCredit, _) => {
             "  # Change a sandbox line of credit

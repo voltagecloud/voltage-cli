@@ -4,6 +4,8 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 ## Unreleased
 
+- Check hold expiry (1–7200 seconds) and wallet capacity (1–100 or null) before submitting. Use `payments hold-settings get` and `set` to manage wallet and credit line preferences on supported deployments.
+
 - Create fixed hold invoices with `payments receive --kind bolt11hold --payment-hash HASH`, then use `payments settle` with an encrypted body or `payments cancel` on supported deployments. Added `wallets summary` from the same API snapshot.
 
 - `voltage context --format env` prints the effective organization, environment, and wallet as `VOLTAGE_*` dotenv lines, the names the `voltage-api` agent skill's helper reads, so a profile's scope can be handed to it. It leaves out unset values, never prints a credential, and fails with exit code 2 when more than one environment is selected.

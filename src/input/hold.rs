@@ -3,6 +3,18 @@ use super::{Error, OperationId, RawPayload, Result, Uuid};
 
 pub(super) fn validate(operation: OperationId, body: RawPayload<'_>) -> Result<()> {
     match operation {
+        OperationId::UpdateWalletPolicies => bounded(
+            &body.0["max_active_hold_invoices"],
+            100,
+            "max_active_hold_invoices must be an integer from 1 to 100 or null",
+        ),
+        OperationId::SetHoldInvoicePreference => {
+            only(body, &["enabled"])?;
+            if !body.0["enabled"].is_boolean() {
+                return Err(Error::usage("Provide a boolean enabled preference"));
+            }
+            Ok(())
+        }
         OperationId::SettlePayment | OperationId::CancelPayment => action(operation, body),
         _ if !operation.takes_payment_payload() => Ok(()),
         _ if body.text("payment_kind") == Some("bolt11hold") => create(operation, body),
@@ -11,6 +23,14 @@ pub(super) fn validate(operation: OperationId, body: RawPayload<'_>) -> Result<(
         }
         _ => Ok(()),
     }
+}
+
+// Omission uses the server rules. Null explicitly clears a wallet override.
+fn bounded(value: &serde_json::Value, max: u64, message: &'static str) -> Result<()> {
+    if value.is_null() || value.as_u64().is_some_and(|n| (1..=max).contains(&n)) {
+        return Ok(());
+    }
+    Err(Error::usage(message))
 }
 
 fn only(body: RawPayload<'_>, fields: &[&str]) -> Result<()> {
@@ -46,6 +66,11 @@ fn create(operation: OperationId, body: RawPayload<'_>) -> Result<()> {
     if body.is_usd() && body.uuid("quote_id")?.is_none() {
         return Err(Error::usage("A USD hold needs --quote QUOTE_ID"));
     }
+    bounded(
+        &body.0["expiration"],
+        7200,
+        "Hold expiration must be 1 to 7200 whole seconds",
+    )?;
     amount(RawPayload(&body.0["amount"]))?;
     only(
         body,
@@ -154,6 +179,55 @@ mod tests {
         assert!(validate(OperationId::CreatePayment, RawPayload(&hold)).is_ok());
         hold["amount"]["amount"] = json!(0);
         assert!(validate(OperationId::CreatePayment, RawPayload(&hold)).is_err());
+    }
+
+    #[test]
+    fn hold_limits_allow_inheritance_and_reject_out_of_range_values() {
+        for (operation, key, max, base) in [
+            (
+                OperationId::CreatePayment,
+                "expiration",
+                7200,
+                json!({"payment_kind":"bolt11hold",
+             "payment_hash":"01".repeat(32), "amount":{"currency":"btc","amount":1}}),
+            ),
+            (
+                OperationId::UpdateWalletPolicies,
+                "max_active_hold_invoices",
+                100,
+                json!({}),
+            ),
+        ] {
+            let mut body = base;
+            assert!(validate(operation, RawPayload(&body)).is_ok());
+            for value in [json!(null), json!(1), json!(max)] {
+                body[key] = value;
+                assert!(validate(operation, RawPayload(&body)).is_ok());
+            }
+            for value in [
+                json!(0),
+                json!(max + 1),
+                json!(-1),
+                json!(2.5),
+                json!("2"),
+                json!(true),
+            ] {
+                body[key] = value;
+                assert!(validate(operation, RawPayload(&body)).is_err());
+            }
+        }
+        let pref = |value: &serde_json::Value| {
+            validate(OperationId::SetHoldInvoicePreference, RawPayload(value))
+        };
+        assert!(pref(&json!({"enabled":false})).is_ok());
+        assert!(pref(&json!({"enabled":true})).is_ok());
+        for body in [
+            json!({}),
+            json!({"enabled":"true"}),
+            json!({"enabled":true,"parent_enabled":true}),
+        ] {
+            assert!(pref(&body).is_err());
+        }
     }
 
     #[test]

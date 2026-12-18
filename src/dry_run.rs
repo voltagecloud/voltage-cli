@@ -172,6 +172,9 @@ fn action(invocation: &ApiInvocation) -> String {
 /// the payment's own.
 fn facts(invocation: &ApiInvocation, described: &Envelope) -> Value {
     let mut facts = Map::new();
+    if let Some(scope) = &invocation.hold_scope {
+        facts.insert("scope".into(), Value::String(scope.clone()));
+    }
     // The request path's target, which a raw `--data` body's own `id` does not change.
     if let (Some(target), Some(id)) = (invocation.operation.target, invocation.resource_id) {
         facts.insert(

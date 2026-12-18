@@ -684,8 +684,12 @@ async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
             .replace("{line_id}", RESOURCE)
             .replace("{bill_id}", RESOURCE)
             .replace("{delivery_id}", RESOURCE)
-            .replace("{session_id}", RESOURCE);
-        let body = if op.id == OperationId::SettlePayment {
+            .replace("{session_id}", RESOURCE)
+            .replace("{scope}", "line_of_credit")
+            .replace("{resource_id}", RESOURCE);
+        let body = if op.id == OperationId::SetHoldInvoicePreference {
+            json!({"enabled":false})
+        } else if op.id == OperationId::SettlePayment {
             json!({"operation_id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"})
         } else if op.id == OperationId::CancelPayment {
             json!({"operation_id":RESOURCE})
@@ -729,6 +733,9 @@ async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
             .args(["--org", ORG, "--env", ENV, "--show-secrets"]);
         if op.target.is_some() {
             cmd.arg(target);
+        }
+        if op.has_parameter("scope") {
+            cmd.args(["--scope", "line_of_credit"]);
         }
         if op.path.contains("{webhook_id}") && op.target != Some(ResourceTarget::WebhookId) {
             cmd.args(["--webhook", RESOURCE]);
@@ -7469,7 +7476,7 @@ fn placeholder(word: &str) -> &str {
 
 /// Request bodies for the files the documented and help `--data` examples name, just
 /// complete enough for local validation. A new `@FILE` in an example needs a body here.
-fn data_stubs() -> [(&'static str, Value); 10] {
+fn data_stubs() -> [(&'static str, Value); 11] {
     [
         (
             "payment.json",
@@ -7481,7 +7488,8 @@ fn data_stubs() -> [(&'static str, Value); 10] {
             json!({"operation_id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"}),
         ),
         ("cancel.json", json!({"operation_id":RESOURCE})),
-        ("policies.json", json!({})),
+        ("policies.json", json!({"max_active_hold_invoices":80})),
+        ("preference.json", json!({"enabled":false})),
         (
             "test-delivery.json",
             json!({"delivery_id": RESOURCE, "payload": {"type": "test",
@@ -8456,7 +8464,7 @@ async fn hold_invoice_uses_hash_and_waits_for_the_invoice() {
     let (server, dir) = fixture().await;
     let hash = "ab".repeat(32);
     let expected = json!({"id":RESOURCE, "wallet_id":WALLET, "payment_kind":"bolt11hold",
-        "payment_hash":hash, "amount":{"currency":"btc","amount":100_000}, "expiration":600});
+        "payment_hash":hash, "amount":{"currency":"btc","amount":100_000}, "expiration":7200});
     respond_once(
         &server,
         route("POST", payments_path()).and(body_json(expected)),
@@ -8495,13 +8503,36 @@ async fn hold_invoice_uses_hash_and_waits_for_the_invoice() {
             "--unit",
             "sats",
             "--expiration",
-            "600",
+            "7200",
             "--wait",
             "ready",
         ])
         .assert()
         .success();
     assert!(stdout(&result).contains(EXAMPLE_INVOICE));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn update_hold_limit_sets_and_resets_only_the_wallet_override() {
+    let (server, dir) = fixture().await;
+    let path = format!("/organizations/{ORG}/wallets/{WALLET}/policies");
+    for limit in [json!(80), json!(null)] {
+        let body = json!({"max_active_hold_invoices":limit});
+        respond_once(
+            &server,
+            route("PATCH", path.clone()).and(body_json(body.clone())),
+            accepted(),
+        )
+        .await;
+        cli(dir.path(), &server)
+            .args([
+                "wallets", "policies", "update", WALLET, "--org", ORG, "--data", "-",
+            ])
+            .write_stdin(body.to_string())
+            .assert()
+            .success();
+    }
     server.verify().await;
 }
 

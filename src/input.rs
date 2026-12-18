@@ -78,7 +78,12 @@ impl Request {
             ));
         }
         Ok(Self {
-            path: path(operation, invocation.resource_id, scope)?,
+            path: path(
+                operation,
+                invocation.resource_id,
+                scope,
+                invocation.hold_scope.as_deref(),
+            )?,
             query,
             body,
             body_id,
@@ -90,7 +95,7 @@ impl Request {
     /// No flag, `--query` override, or body applies.
     pub fn scoped(operation: &Operation, scope: &Scope) -> Result<Self> {
         Ok(Self {
-            path: path(operation, None, scope)?,
+            path: path(operation, None, scope, None)?,
             query: query(operation, &[], &[], scope)?,
             body: None,
             body_id: None,
@@ -745,13 +750,25 @@ fn check_payload(
 }
 
 /// Substitute every path placeholder from the positional target or the scope.
-fn path(operation: &Operation, resource_id: Option<Uuid>, scope: &Scope) -> Result<String> {
+fn path(
+    operation: &Operation,
+    resource_id: Option<Uuid>,
+    scope: &Scope,
+    hold_scope: Option<&str>,
+) -> Result<String> {
     let mut path = operation.path.clone();
     for parameter in operation
         .parameters
         .iter()
         .filter(|parameter| parameter.location == ParameterLocation::Path)
     {
+        if parameter.name == "scope" {
+            let value = hold_scope
+                .filter(|s| parameter.values.iter().any(|v| v == s))
+                .ok_or_else(|| Error::usage("Use --scope wallet or --scope line_of_credit"))?;
+            path = path.replace("{scope}", value);
+            continue;
+        }
         let is_target = operation
             .target
             .is_some_and(|target| target.parameter_name() == parameter.name);
@@ -1445,6 +1462,26 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn hold_creation_settings_require_one_explicit_resource_scope() {
+        let args = ["voltage", "payments", "hold-settings", "get", WALLET];
+        assert!(Invocation::try_parse_from(args).is_err());
+        for name in ["organization", "../other", "Wallet"] {
+            assert!(Invocation::try_parse_from(args.into_iter().chain(["--scope", name])).is_err());
+        }
+        for name in ["wallet", "line_of_credit"] {
+            let request =
+                build(&["payments", "hold-settings", "get", WALLET, "--scope", name]).unwrap();
+            assert_eq!(
+                request.path,
+                format!(
+                    "/organizations/{ORG}/environments/{ENV}/hold_invoice_settings/{name}/{WALLET}"
+                )
+            );
+        }
+        assert!(Request::scoped(operation(OperationId::GetHoldInvoiceSettings), &scope()).is_err());
     }
 
     #[test]
