@@ -29,6 +29,37 @@ API host. Check the endpoint and wallet network before executing.
 A hold invoice is a Lightning receive that you resolve later. Voltage Swaps
 uses `flow_preference` on outgoing payments. Omit that field for holds.
 
+### Check creation and capacity
+
+Use `--scope wallet` with a wallet ID or `--scope line_of_credit` with a credit
+line ID. Both `enabled` and `parent_enabled` must be true. To opt out, put
+`{"enabled":false}` in `preference.json`. Use `{"enabled":true}` to restore
+inheritance. This cannot undo a parent restriction.
+
+```sh
+voltage payments hold-settings get WALLET_ID --scope wallet --profile staging --json
+voltage payments hold-settings get LINE_ID --scope line_of_credit --profile staging --json
+voltage payments hold-settings set WALLET_ID --scope wallet --profile staging --data @preference.json --execute
+```
+
+On staging, a wallet defaults to 64 active hold invoices, including unpaid
+invoices. The issuer shares 100 reservations across wallets. To change only
+this wallet's limit, put `{"max_active_hold_invoices":80}` in `policies.json`.
+Use an integer from 1 to 100, or `null` to restore the default. Leaving out
+the field preserves it. Lowering the limit leaves existing holds in place.
+
+```sh
+voltage wallets policies update WALLET_ID --profile staging --data @policies.json --execute
+voltage wallets policies get WALLET_ID --profile staging --json
+```
+
+Reads need Read permission. Writes need Write permission. Remove `--execute`
+to preview a change. After a policy update returns HTTP 202, repeat the read
+with bounded backoff. Look for `data.limit` on the `max_active_hold_invoices`
+entry. After reset that entry disappears.
+
+### Create and resolve
+
 Supply a 64-hex `PAYMENT_HASH`. You can create the invoice
 before learning its preimage. If you originate the secret, generate a fresh random
 32-byte preimage in a trusted server process, retain it privately and hash the
@@ -38,11 +69,17 @@ with your transaction. Hosted Checkout does not support hold invoices.
 ```sh
 voltage payments receive --profile staging --wallet WALLET_ID --id PAYMENT_ID \
   --currency btc --kind bolt11hold --payment-hash PAYMENT_HASH \
-  --amount 100 --unit sats --expiration 600 --wait ready --execute
+  --amount 100 --unit sats --expiration 7200 --wait ready --execute
 voltage payments get PAYMENT_ID --profile staging --json
 ```
 
-The example requests 100 sats with a 600-second invoice lifetime. Use a fixed
+The example requests 100 sats with a two-hour lifetime. On staging,
+`--expiration` accepts 1–7200 seconds from issuance and defaults to 600.
+A quote may shorten the lifetime. An HTLC deadline can trigger earlier
+cancellation. The clock does not restart on acceptance, and even two hours
+cannot guarantee a particular number of Bitcoin confirmations.
+
+Use a fixed
 positive BTC or USD amount. USD credit lines require a matching, fresh quote
 (`--quote QUOTE_ID`), including when the invoice amount is in BTC. Omit
 `--description`. The policy check endpoint does not support holds.

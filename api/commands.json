@@ -366,5 +366,21 @@
       "allowed-origins"
     ],
     "target": "session_id"
+  },
+  "get_hold_invoice_settings": {
+    "command": [
+      "payments",
+      "hold-settings",
+      "get"
+    ],
+    "target": "resource_id"
+  },
+  "set_hold_invoice_preference": {
+    "command": [
+      "payments",
+      "hold-settings",
+      "set"
+    ],
+    "target": "resource_id"
   }
 }

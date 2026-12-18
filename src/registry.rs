@@ -25,6 +25,8 @@ pub enum OperationId {
     GetWalletLedgerAsUser,
     GetWalletPolicies,
     UpdateWalletPolicies,
+    GetHoldInvoiceSettings,
+    SetHoldInvoicePreference,
     GetPayments,
     CreatePayment,
     SettlePayment,
@@ -69,7 +71,7 @@ pub enum OperationId {
 
 impl OperationId {
     /// Every variant, in contract order, for exhaustiveness checks.
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 52] = [
         Self::GetAllOrganizationSupportedAssets,
         Self::GetAllOrganizationsWalletsAsUser,
         Self::CreateWallet,
@@ -80,6 +82,8 @@ impl OperationId {
         Self::GetWalletLedgerAsUser,
         Self::GetWalletPolicies,
         Self::UpdateWalletPolicies,
+        Self::GetHoldInvoiceSettings,
+        Self::SetHoldInvoicePreference,
         Self::GetPayments,
         Self::CreatePayment,
         Self::SettlePayment,
@@ -281,6 +285,7 @@ pub enum ResourceTarget {
     DeliveryId,
     QuoteId,
     SessionId,
+    ResourceId,
 }
 
 impl ResourceTarget {
@@ -295,6 +300,7 @@ impl ResourceTarget {
             Self::DeliveryId => "delivery_id",
             Self::QuoteId => "quote_id",
             Self::SessionId => "session_id",
+            Self::ResourceId => "resource_id",
         }
     }
 
@@ -309,6 +315,7 @@ impl ResourceTarget {
             Self::DeliveryId => "DELIVERY_ID",
             Self::QuoteId => "QUOTE_ID",
             Self::SessionId => "SESSION_ID",
+            Self::ResourceId => "RESOURCE_ID",
         }
     }
 }
@@ -603,6 +610,7 @@ mod tests {
             ResourceTarget::DeliveryId,
             ResourceTarget::QuoteId,
             ResourceTarget::SessionId,
+            ResourceTarget::ResourceId,
         ] {
             assert_eq!(target.parameter_name().to_uppercase(), target.value_name());
         }
