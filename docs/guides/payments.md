@@ -16,9 +16,13 @@ Amounts are decimals in the unit you name with `--unit` (`msats`, `sats`, `btc`,
 ## Hold invoices
 
 Check the target API and CLI version first. The staging contract includes holds.
-The production contract did not advertise them on 2026-12-18. A Voltage
-administrator must enable hold creation on the wallet's line of credit. These
-examples assume the [staging alias](../development.md#try-a-pull-request-on-staging)
+The production contract did not advertise them on 2026-12-18. On deployments with
+`hold_invoice_settings`, eligible wallets allow creation by default. If you get
+`feature_flag_disabled`, check the wallet and credit line preferences and ask
+Voltage to check organization access. Older deployments require an administrator
+to enable the line. Disabling creation preserves existing holds.
+
+These examples assume the [staging alias](../development.md#try-a-pull-request-on-staging)
 and a configured staging profile. The profile name alone does not change the
 API host. Check the endpoint and wallet network before executing.
 
