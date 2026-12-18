@@ -13,6 +13,62 @@ voltage payments send --profile prod --wallet WALLET_ID \
 
 Amounts are decimals in the unit you name with `--unit` (`msats`, `sats`, `btc`, `cents`, `usd`) and are converted to the API's integer base units exactly; a value with more precision than the unit allows is rejected. Without `--unit`, an amount is in the currency's base unit: msats for BTC and cents for USD, so `--amount 1000` is 1 sat. `--max-fee` without `--fee-unit` is in msats. `--currency` is the wallet currency for sends and the receive currency for open-amount receives. Without it, the payment reads the wallet and uses its line of credit's currency. That read needs a credential, also when the change is only described, and stderr says which currency was used. A `--unit` in another currency is then rejected, and a USD wallet's amount needs `--unit`: a cent is worth more than a sat, so an amount meant in sats would overpay. A wallet that holds an asset needs the complete body with `--data`. Fee limits cover network and provider fees only. A send notes on stderr that its fee limit excludes processing fees.
 
+## Hold invoices
+
+Check the target API and CLI version first. The staging contract includes holds.
+The production contract did not advertise them on 2026-12-18. A Voltage
+administrator must enable hold creation on the wallet's line of credit. These
+examples assume the [staging alias](../development.md#try-a-pull-request-on-staging)
+and a configured staging profile. The profile name alone does not change the
+API host. Check the endpoint and wallet network before executing.
+
+A hold invoice is a Lightning receive that you resolve later. Voltage Swaps
+uses `flow_preference` on outgoing payments. Omit that field for holds.
+
+Supply a 64-hex `PAYMENT_HASH`. You can create the invoice
+before learning its preimage. If you originate the secret, generate a fresh random
+32-byte preimage in a trusted server process, retain it privately and hash the
+raw bytes with SHA-256. Pass only the hash to the CLI. Persist the payment UUID
+with your transaction. Hosted Checkout does not support hold invoices.
+
+```sh
+voltage payments receive --profile staging --wallet WALLET_ID --id PAYMENT_ID \
+  --currency btc --kind bolt11hold --payment-hash PAYMENT_HASH \
+  --amount 100 --unit sats --expiration 600 --wait ready --execute
+voltage payments get PAYMENT_ID --profile staging --json
+```
+
+The example requests 100 sats with a 600-second invoice lifetime. Use a fixed
+positive BTC or USD amount. USD credit lines require a matching, fresh quote
+(`--quote QUOTE_ID`), including when the invoice amount is in BTC. Omit
+`--description`. The policy check endpoint does not support holds.
+
+A ready invoice is available to share. The `receiving` status alone does not
+confirm a locked HTLC. If you operate a swap service, verify your settlement
+condition independently before releasing the other leg. Inspect the payment's `data.payment_request`,
+`data.payment_hash`, `data.expires_at` and `data.settlement_key`. Choose **one**
+authorized action. The CLI reads the complete request from a private file or
+stdin (`--data -`). Remove `--execute` for a local preview.
+
+```sh
+# Settle with an encrypted envelope
+voltage payments settle PAYMENT_ID --profile staging --data @settle.json --execute
+# Alternatively, cancel without a preimage
+voltage payments cancel PAYMENT_ID --profile staging --data @cancel.json --execute
+```
+
+For cancellation, supply `{"operation_id":"<new non-nil UUID>"}`. For settlement,
+include the same field and a `payload` string containing the compact JWE for that
+operation. Use the issued RSA-3072 key and the compact JWE v1 format with
+`RSA-OAEP-256` and `A256GCM`. See the `voltage-api` skill's server-side
+`sealHold` example for the protected header and bound claims. The application
+encrypts the preimage before calling the CLI. Keep
+preimages out of arguments, request files, output and logs.
+
+HTTP 202 queues the action. Read the payment again to confirm its final status.
+After a timeout, reconcile the original payment and operation IDs before taking
+any further action. Never retry with a new ID to resolve an uncertain result.
+
 ## Choose a wallet for an invoice
 
 On a terminal, a payment without `--wallet` offers a wallet picker. Elsewhere, such as with `--json`, `--no-input`, or in a script, `payments send --invoice` without `--wallet` lists the organization's wallets (in the `--env` environment when one is given) and names those that could pay. A wallet qualifies when it is active, is on the invoice's network, holds the `--currency` currency (or BTC or USD without `--currency`), and has funds: its available balance plus its credit limit (`limit`) is positive, since the API lets a payment draw the balance down to minus the limit. A BTC balance's funds must also cover the invoice's amount. A USD balance pays through a quote, so its amount is not compared, and the candidate has `needs_quote: true` and a `quote` command that converts the invoice's amount with `--unit sats --to usd`; add `--quote QUOTE_ID` to the send. The invoice prefix gives the network: `lnbc` is mainnet, `lntb` testnet, `lntbs` signet, which includes mutinynet, and `lnbcrt` regtest, which no wallet uses. The error then exits with code 2. Its hint gives `--wallet ID` with the scope flags for each qualifying wallet, or says why each wallet does not qualify, naming up to five and counting the rest. Without `--env`, each wallet's flags and quote command add that wallet's own `--env`, which the payment and the quote need. An invoice whose prefix or amount the CLI cannot read is not matched, and nothing is listed. `--json` reports the same in `error.detail`:

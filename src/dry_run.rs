@@ -23,7 +23,8 @@ use serde_json::{Map, Value};
 
 /// Body fields whose values are identifiers, enums, or amounts. Everything else, including
 /// invoices, addresses, descriptions, names, URLs, and metadata, is omitted by default.
-const SHOWN_FIELDS: [&str; 16] = [
+const SHOWN_FIELDS: [&str; 17] = [
+    "operation_id",
     "id",
     "wallet_id",
     "environment_id",

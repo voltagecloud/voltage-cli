@@ -41,6 +41,13 @@
     ],
     "target": "wallet_id"
   },
+  "get_wallet_summary": {
+    "command": [
+      "wallets",
+      "summary"
+    ],
+    "target": null
+  },
   "get_wallet_ledger_as_user": {
     "command": [
       "wallets",
@@ -78,6 +85,20 @@
       "create"
     ],
     "target": null
+  },
+  "settle_payment": {
+    "command": [
+      "payments",
+      "settle"
+    ],
+    "target": "payment_id"
+  },
+  "cancel_payment": {
+    "command": [
+      "payments",
+      "cancel"
+    ],
+    "target": "payment_id"
   },
   "create_treasury_movement": {
     "command": [
