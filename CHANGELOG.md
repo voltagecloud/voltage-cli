@@ -4,7 +4,9 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 ## Unreleased
 
-- Check hold expiry (1–7200 seconds) and wallet capacity (1–100 or null) before submitting. Use `payments hold-settings get` and `set` to manage wallet and credit line preferences on supported deployments.
+- Set a wallet's hold limit above 100 with `wallets policies update`. Any positive 32-bit unsigned integer is valid. Send null to restore the 1,000-invoice default.
+
+- Check hold expiry (1–7200 seconds) and wallet capacity before submitting. Use `payments hold-settings get` and `set` to manage wallet and credit line preferences on supported deployments.
 
 - Create fixed hold invoices with `payments receive --kind bolt11hold --payment-hash HASH`, then use `payments settle` with an encrypted body or `payments cancel` on supported deployments. Added `wallets summary` from the same API snapshot.
 

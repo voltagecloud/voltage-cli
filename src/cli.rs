@@ -1376,8 +1376,8 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
   voltage wallets delete WALLET_ID --profile prod --execute"
         }
         (OperationId::UpdateWalletPolicies, _) => {
-            "  # Set a hold limit in policies.json with {\"max_active_hold_invoices\":80}
-  # Use 1–100, or null to restore the default of 64. The shared issuer cap still applies.
+            "  # Set a hold limit in policies.json with {\"max_active_hold_invoices\":50000}
+  # Use a positive 32-bit unsigned integer or null to restore the default of 1,000.
   voltage wallets policies update WALLET_ID --profile staging --data @policies.json --execute"
         }
         (OperationId::UpdateSandboxLineOfCredit, _) => {
