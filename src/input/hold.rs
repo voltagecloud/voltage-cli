@@ -5,8 +5,8 @@ pub(super) fn validate(operation: OperationId, body: RawPayload<'_>) -> Result<(
     match operation {
         OperationId::UpdateWalletPolicies => bounded(
             &body.0["max_active_hold_invoices"],
-            100,
-            "max_active_hold_invoices must be an integer from 1 to 100 or null",
+            u64::from(u32::MAX),
+            "max_active_hold_invoices must be a positive 32-bit unsigned integer or null",
         ),
         OperationId::SetHoldInvoicePreference => {
             only(body, &["enabled"])?;
@@ -194,7 +194,7 @@ mod tests {
             (
                 OperationId::UpdateWalletPolicies,
                 "max_active_hold_invoices",
-                100,
+                u64::from(u32::MAX),
                 json!({}),
             ),
         ] {

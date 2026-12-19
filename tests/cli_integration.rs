@@ -8517,7 +8517,7 @@ async fn hold_invoice_uses_hash_and_waits_for_the_invoice() {
 async fn update_hold_limit_sets_and_resets_only_the_wallet_override() {
     let (server, dir) = fixture().await;
     let path = format!("/organizations/{ORG}/wallets/{WALLET}/policies");
-    for limit in [json!(80), json!(null)] {
+    for limit in [json!(80), json!(50_000), json!(u32::MAX), json!(null)] {
         let body = json!({"max_active_hold_invoices":limit});
         respond_once(
             &server,

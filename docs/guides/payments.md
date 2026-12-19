@@ -42,11 +42,11 @@ voltage payments hold-settings get LINE_ID --scope line_of_credit --profile stag
 voltage payments hold-settings set WALLET_ID --scope wallet --profile staging --data @preference.json --execute
 ```
 
-On staging, a wallet defaults to 64 active hold invoices, including unpaid
-invoices. The issuer shares 100 reservations across wallets. To change only
-this wallet's limit, put `{"max_active_hold_invoices":80}` in `policies.json`.
-Use an integer from 1 to 100, or `null` to restore the default. Leaving out
-the field preserves it. Lowering the limit leaves existing holds in place.
+The default is 1,000 active hold invoices per wallet, including unpaid invoices.
+To change just this limit, put `{"max_active_hold_invoices":50000}` in
+`policies.json`. Use any positive 32-bit unsigned integer, or `null` to restore
+the default. Leaving out the field preserves it. Lowering the limit leaves
+existing invoices in place. Channel capacity still applies.
 
 ```sh
 voltage wallets policies update WALLET_ID --profile staging --data @policies.json --execute
