@@ -8806,31 +8806,12 @@ async fn a_hold_hash_reservation_that_cannot_be_flushed_blocks_the_request() {
         .register(route("POST", payments_path()).respond_with(accepted()))
         .await;
     let receive = || {
-        let mut command = cli(dir.path(), &server);
-        command
-            .args([
-                "payments",
-                "receive",
-                "--org",
-                ORG,
-                "--env",
-                ENV,
-                "--wallet",
-                WALLET,
-                "--currency",
-                "btc",
-                "--kind",
-                "bolt11hold",
-                "--amount",
-                "1000",
-                "--unit",
-                "sats",
-                "--execute",
-                "--id",
-                RESOURCE,
-                "--preimage-file",
-            ])
-            .arg(&path);
+        let mut command = hold_receive(
+            dir.path(),
+            &server,
+            &["--kind", "bolt11hold", "--execute", "--id", RESOURCE],
+        );
+        command.arg("--preimage-file").arg(&path);
         command.assert()
     };
     // Writable and searchable but not openable: creating a file works, flushing the
