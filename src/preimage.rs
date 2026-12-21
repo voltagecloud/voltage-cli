@@ -94,8 +94,18 @@ impl Preimage {
             if path.symlink_metadata().is_err() {
                 return error;
             }
-            // Published but not confirmed on disk, and kept. No hash was shown for it.
-            error.and_hint("Its hash was not shown. Delete the file and run the command again, or use a new path.")
+            // The file exists, but that does not make it ours: a competing generator may
+            // have published first, and our link then failed. It is ours only if it holds
+            // exactly the bytes this call wrote.
+            if Self::read(path).is_ok_and(|kept| kept.0 == self.0) {
+                // Published but not confirmed on disk, and kept. No hash was shown for it.
+                return error.and_hint("Its hash was not shown. Keep the file: `receive --preimage-file` confirms it on disk before use. Or run the command again with a new path.");
+            }
+            Error::usage(format!(
+                "{} already exists; a preimage file is never overwritten",
+                path.display()
+            ))
+            .with_hint("Another process created it first and it was left untouched. It may back an invoice: keep it, and find out what created it before any change. Use a new path for this preimage.")
         })
     }
 }
@@ -363,6 +373,40 @@ mod tests {
             Preimage::read(&path).unwrap().payment_hash(),
             preimage.payment_hash()
         );
+    }
+
+    /// Two generators race for one path. The loser's link fails after the winner published, so
+    /// it must refuse without deletion advice, leave the winner's bytes, and show no secret.
+    #[test]
+    fn a_generator_that_loses_the_race_refuses_without_advising_deletion() {
+        use crate::durable::faults;
+        use std::sync::mpsc::channel;
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        let (winner, loser) = (Preimage::generate().unwrap(), Preimage::generate().unwrap());
+        let (reached, at_link) = channel();
+        let (resume, resumed) = channel();
+        let error = std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                faults::pause_link(reached, resumed);
+                loser.write_new(&path)
+            });
+            at_link.recv_timeout(faults::BOUND).unwrap();
+            winner.write_new(&path).unwrap();
+            let _ = resume.send(());
+            run.join().unwrap().unwrap_err()
+        });
+        let shown = format!("{error} {}", error.hint.as_deref().unwrap_or_default());
+        assert!(
+            shown.contains("already exists") && shown.contains("untouched"),
+            "{shown}"
+        );
+        assert!(!shown.to_lowercase().contains("delete"), "{shown}");
+        for secret in [winner.hex(), loser.hex()] {
+            assert!(!shown.contains(secret.as_str()), "{shown}");
+        }
+        assert_eq!(Preimage::read(&path).unwrap().hex(), winner.hex());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
