@@ -7,6 +7,7 @@
 use crate::{
     Error, Result,
     config::{check_owner, new_private, read_private},
+    durable,
     output::{Envelope, Outcome},
 };
 use serde::Serialize;
@@ -123,6 +124,7 @@ fn parent(path: &Path) -> &Path {
 /// The containing directory must belong to the current user and be closed to everyone else's
 /// writes, so nobody can swap the file or its name.
 fn check_directory(path: &Path) -> Result<()> {
+    durable::require_private_files("A hold preimage file")?;
     if path.file_name().is_none() {
         return Err(Error::usage(format!(
             "{} does not name a file",
@@ -217,18 +219,15 @@ impl Preimage {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;
 
     fn private_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
 
@@ -260,7 +259,6 @@ mod tests {
         assert_eq!(Preimage::read(&path).unwrap().payment_hash(), KNOWN_HASH);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_new_file_is_owner_only_and_never_overwritten() {
         use std::os::unix::fs::PermissionsExt;
@@ -277,7 +275,6 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_symlink_is_never_followed_or_written_through() {
         let dir = private_dir();
@@ -290,7 +287,6 @@ mod tests {
         assert!(Preimage::read(&link).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn unsafe_permissions_and_directories_are_rejected() {
         use std::os::unix::fs::PermissionsExt;
@@ -369,5 +365,24 @@ mod tests {
             file.write_all(content.as_bytes()).unwrap();
             assert_eq!(Preimage::read(&path).unwrap().payment_hash(), KNOWN_HASH);
         }
+    }
+}
+
+/// Where private files cannot be guaranteed, a preimage file is neither written nor read.
+#[cfg(all(test, not(unix)))]
+mod unsupported_platform {
+    use super::*;
+
+    #[test]
+    fn a_preimage_is_refused_in_both_directions_without_touching_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preimage");
+        let error = Preimage::generate().unwrap().write_new(&path).unwrap_err();
+        assert!(error.to_string().contains("not available on this platform"));
+        assert!(!path.exists());
+        std::fs::write(&path, format!("{}\n", "01".repeat(32))).unwrap();
+        let error = Preimage::read(&path).unwrap_err();
+        assert!(error.to_string().contains("not available on this platform"));
+        assert!(check_new(&dir.path().join("other")).is_err());
     }
 }
