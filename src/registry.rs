@@ -25,8 +25,12 @@ pub enum OperationId {
     GetWalletLedgerAsUser,
     GetWalletPolicies,
     UpdateWalletPolicies,
+    GetHoldInvoiceSettings,
+    SetHoldInvoicePreference,
     GetPayments,
     CreatePayment,
+    SettlePayment,
+    CancelPayment,
     CreateTreasuryMovement,
     CheckPayment,
     GetPaymentSummary,
@@ -67,7 +71,7 @@ pub enum OperationId {
 
 impl OperationId {
     /// Every variant, in contract order, for exhaustiveness checks.
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 52] = [
         Self::GetAllOrganizationSupportedAssets,
         Self::GetAllOrganizationsWalletsAsUser,
         Self::CreateWallet,
@@ -78,8 +82,12 @@ impl OperationId {
         Self::GetWalletLedgerAsUser,
         Self::GetWalletPolicies,
         Self::UpdateWalletPolicies,
+        Self::GetHoldInvoiceSettings,
+        Self::SetHoldInvoicePreference,
         Self::GetPayments,
         Self::CreatePayment,
+        Self::SettlePayment,
+        Self::CancelPayment,
         Self::CreateTreasuryMovement,
         Self::CheckPayment,
         Self::GetPaymentSummary,
@@ -277,6 +285,7 @@ pub enum ResourceTarget {
     DeliveryId,
     QuoteId,
     SessionId,
+    ResourceId,
 }
 
 impl ResourceTarget {
@@ -291,6 +300,7 @@ impl ResourceTarget {
             Self::DeliveryId => "delivery_id",
             Self::QuoteId => "quote_id",
             Self::SessionId => "session_id",
+            Self::ResourceId => "resource_id",
         }
     }
 
@@ -305,6 +315,7 @@ impl ResourceTarget {
             Self::DeliveryId => "DELIVERY_ID",
             Self::QuoteId => "QUOTE_ID",
             Self::SessionId => "SESSION_ID",
+            Self::ResourceId => "RESOURCE_ID",
         }
     }
 }
@@ -525,7 +536,7 @@ mod tests {
     #[test]
     fn only_lists_without_paging_return_everything_at_once() {
         assert!(operation(OperationId::GetWebhooksAsUser).lists_everything_at_once());
-        // A paginated list, a single read, and a change are not.
+        // Paginated lists, a single read, and a change are not.
         for id in [
             OperationId::GetAllOrganizationsWalletsAsUser,
             OperationId::GetPayments,
@@ -599,6 +610,7 @@ mod tests {
             ResourceTarget::DeliveryId,
             ResourceTarget::QuoteId,
             ResourceTarget::SessionId,
+            ResourceTarget::ResourceId,
         ] {
             assert_eq!(target.parameter_name().to_uppercase(), target.value_name());
         }

@@ -162,6 +162,8 @@ impl Amount {
 #[serde(rename_all = "lowercase")]
 pub enum ReceiveKind {
     Bolt11,
+    #[value(name = "bolt11hold")]
+    Bolt11Hold,
     Onchain,
     Bip21,
     Stablecoin,
@@ -487,6 +489,10 @@ mod tests {
             );
         }
         assert_eq!(solana_mint(&"1".repeat(32)), Some([0; 32]));
+        let mut one = [0; 32];
+        one[31] = 1;
+        assert_eq!(solana_mint(&format!("{}2", "1".repeat(31))), Some(one));
+        assert_eq!(solana_mint(&format!("{}2", "1".repeat(32))), None);
     }
 
     #[test]

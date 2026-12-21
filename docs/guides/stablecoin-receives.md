@@ -54,4 +54,3 @@ A wait timeout does not mean settlement failed. Read the same payment ID to chec
 A 403 `access_rights` response can indicate missing permission or organization allowlisting.
 A 422 `invalid_data` response can indicate quote validation failure. Check the server's detail and quote before proceeding.
 The CLI hints describe these checks; they never retry the mutation.
-
