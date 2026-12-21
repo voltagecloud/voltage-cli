@@ -7541,6 +7541,8 @@ async fn assert_changes_describe_offline(examples: Vec<String>, minimum: usize) 
     let changes: Vec<String> = examples
         .into_iter()
         .filter(|example| example.split_whitespace().any(|word| word == "--execute"))
+        // Hold preimage files are refused where private files cannot be guaranteed.
+        .filter(|example| cfg!(unix) || !example.contains("--preimage-file"))
         .collect();
     assert!(changes.len() >= minimum, "{changes:?}");
     for example in &changes {
@@ -7586,11 +7588,11 @@ async fn assert_changes_describe_offline(examples: Vec<String>, minimum: usize) 
 /// A synthetic preimage file: 32 bytes of 0x01 as 64 hex digits, readable only by its owner.
 fn write_preimage(path: &Path) {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
         .open(path)
         .unwrap()
         .write_all(format!("{}\n", "01".repeat(32)).as_bytes())
@@ -8580,6 +8582,7 @@ async fn hold_actions_preview_without_sending_or_printing_payloads() {
 
 /// A private directory for preimage files, which the CLI only trusts when it is closed to
 /// other users' writes.
+#[cfg(unix)]
 fn preimage_dir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
@@ -8587,6 +8590,7 @@ fn preimage_dir() -> tempfile::TempDir {
     dir
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn generate_preimage_previews_then_writes_a_private_file_and_shows_only_its_hash() {
     use sha2::{Digest, Sha256};
@@ -8632,6 +8636,7 @@ async fn generate_preimage_previews_then_writes_a_private_file_and_shows_only_it
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn generate_preimage_refuses_an_unsafe_path_without_writing() {
     use std::os::unix::fs::PermissionsExt;
@@ -8659,6 +8664,7 @@ async fn generate_preimage_refuses_an_unsafe_path_without_writing() {
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_hold_receive_sends_only_the_hash_of_the_preimage_file() {
     use sha2::{Digest, Sha256};
@@ -8720,6 +8726,7 @@ async fn a_hold_receive_sends_only_the_hash_of_the_preimage_file() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_hold_receive_rejects_a_bad_preimage_file_before_any_request() {
     use std::os::unix::fs::PermissionsExt;
@@ -8771,6 +8778,7 @@ async fn a_hold_receive_rejects_a_bad_preimage_file_before_any_request() {
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_preimage_file_backs_one_invoice_and_a_retry_of_that_invoice_is_allowed() {
     let (server, dir) = fixture().await;
@@ -8814,4 +8822,94 @@ async fn a_preimage_file_backs_one_invoice_and_a_retry_of_that_invoice_is_allowe
     let other = receive("55555555-5555-4555-8555-555555555555").code(2);
     assert!(stderr(&other).contains("must never be reused"));
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+/// A reservation that cannot be made durable stops the command before any request, and a
+/// reservation that did reach the disk is still there for the next process.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hold_hash_reservation_that_cannot_be_flushed_blocks_the_request() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root opens any directory, so the flush could not fail.
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let path = files.path().join("hold-1.preimage");
+    write_preimage(&path);
+    server
+        .register(route("POST", payments_path()).respond_with(accepted()))
+        .await;
+    let receive = || {
+        let mut command = cli(dir.path(), &server);
+        command
+            .args([
+                "payments",
+                "receive",
+                "--org",
+                ORG,
+                "--env",
+                ENV,
+                "--wallet",
+                WALLET,
+                "--currency",
+                "btc",
+                "--kind",
+                "bolt11hold",
+                "--amount",
+                "1000",
+                "--unit",
+                "sats",
+                "--execute",
+                "--id",
+                RESOURCE,
+                "--preimage-file",
+            ])
+            .arg(&path);
+        command.assert()
+    };
+    // Writable and searchable but not openable: creating a file works, flushing the
+    // directory cannot.
+    let hashes = dir.path().join("hold-hashes");
+    std::fs::create_dir(&hashes).unwrap();
+    std::fs::set_permissions(&hashes, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let failed = receive().code(2);
+    assert!(stderr(&failed).contains("Cannot flush"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(std::fs::read_dir(&hashes).is_err());
+    std::fs::set_permissions(&hashes, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(file_names(&hashes).len(), 0);
+    // The retry flushes everything and goes through; a later process still finds the file.
+    receive().success();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let names = file_names(&hashes);
+    assert_eq!(names.len(), 1);
+    receive().success();
+    assert_eq!(file_names(&hashes), names);
+}
+
+/// Where private files cannot be guaranteed, a preimage file is refused before anything is
+/// written or sent. The Windows CI job only compiles this test; the library tests run there.
+#[cfg(not(unix))]
+#[tokio::test]
+async fn hold_preimage_files_are_refused_where_private_files_cannot_be_guaranteed() {
+    let (server, dir) = fixture().await;
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("hold-1.preimage");
+    for execute in [false, true] {
+        let mut command = cli(dir.path(), &server);
+        command
+            .env_remove("VOLTAGE_EXECUTE")
+            .args(["payments", "generate-preimage", "--output-file"])
+            .arg(&path);
+        if execute {
+            command.arg("--execute");
+        }
+        let failed = command.assert().code(2);
+        assert!(stderr(&failed).contains("not available on this platform"));
+    }
+    assert!(!path.exists());
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
