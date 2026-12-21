@@ -4,6 +4,10 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 ## Unreleased
 
+- Follow wallet cursor pages for wallet pickers and `wallets list --all-orgs --all`.
+
+- Receive USDC/USDT with an explicit USD-to-deployment quote, display token amounts using deployment decimals, and show the address with `--qr` or `--copy`. Stablecoin receives require organization enablement; QR/copy requires a valid deployment in the response.
+
 - Set a wallet's hold limit above 100 with `wallets policies update`. Any positive 32-bit unsigned integer is valid. Send null to restore the 1,000-invoice default.
 
 - Check hold expiry (1–7200 seconds) and wallet capacity before submitting. Use `payments hold-settings get` and `set` to manage wallet and credit line preferences on supported deployments.

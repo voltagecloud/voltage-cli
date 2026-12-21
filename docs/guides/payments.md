@@ -2,6 +2,8 @@
 
 ## Receive and send
 
+For USDC and USDT, see [Stablecoin receives](stablecoin-receives.md).
+
 ```sh
 voltage payments receive --profile prod --wallet WALLET_ID \
   --currency btc --kind bolt11 --amount 1000 --unit sats --wait ready --execute

@@ -74,6 +74,7 @@ All codes are in the [exit code reference](docs/reference/exit-codes.md).
 | [Install](docs/guides/install.md) | Platforms, download verification, completions, credential stores |
 | [Log in and use profiles](docs/guides/login-and-profiles.md) | Browser login, API keys, scope, profiles, `voltage context` |
 | [Payments](docs/guides/payments.md) | Receive, send, wait, quotes, prices |
+| [Stablecoin receives](docs/guides/stablecoin-receives.md) | USDC and USDT quotes and deposit addresses |
 | [Requests](docs/guides/requests.md) | Request bodies, filters, paging |
 | [Checkout](docs/guides/checkout.md) | Session and stream tokens, events |
 | [Scripting](docs/guides/scripting.md) | JSON, `--execute` in scripts, quiet output |
