@@ -310,19 +310,33 @@ fn check_deadline(expires_at: u64, now: u64, replay: bool) -> Result<()> {
 /// The API's limit on a settlement payload.
 const MAX_PAYLOAD: usize = 16_384;
 
-/// Whether `id` and `payload` could be accepted: a non-nil ID and a compact JWE of five
-/// non-empty base64url parts within the API's size limit.
-fn is_request(id: Uuid, payload: &str) -> bool {
+/// Whether `id` and `payload` are a request this CLI could have sealed for `key_id`: a
+/// non-nil ID and a compact JWE whose five parts decode as strict unpadded base64url, whose
+/// protected header is exactly the v1 header for that key, whose wrapped key, IV and tag have
+/// the lengths of RSA-3072 OAEP and A256GCM, and whose ciphertext is not empty. Nothing is
+/// decrypted, so this does not authenticate the ciphertext.
+fn is_request(id: Uuid, payload: &str, key_id: Uuid) -> bool {
     let parts: Vec<&str> = payload.split('.').collect();
-    !id.is_nil()
-        && payload.len() <= MAX_PAYLOAD
-        && parts.len() == 5
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
+    if id.is_nil() || payload.len() > MAX_PAYLOAD || parts.len() != 5 {
+        return false;
+    }
+    let Ok(bytes) = parts
+        .iter()
+        .map(|part| jose_rs::base64url::decode(part))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    let header = serde_json::from_slice::<Value>(&bytes[0]).ok();
+    header == Some(header_for(key_id))
+        && (bytes[1].len(), bytes[2].len(), bytes[4].len()) == (384, 12, 16)
+        && !bytes[3].is_empty()
+}
+
+/// The protected header of a settlement sealed for `key_id`.
+fn header_for(key_id: Uuid) -> Value {
+    json!({"alg": "RSA-OAEP-256", "enc": "A256GCM", "kid": key_id.to_string(),
+        "typ": "application/vnd.voltage.hold-settlement+jwe", "ver": 1})
 }
 
 /// The `{id, payload}` body for this payment: the retained one when an earlier attempt exists
@@ -346,7 +360,7 @@ pub fn body(
             )
         };
         let kept: Retained = serde_json::from_str(&read_private(&path)?).map_err(|_| unusable())?;
-        if !is_request(kept.id, &kept.payload) {
+        if !is_request(kept.id, &kept.payload, kept.key_id) {
             return Err(unusable());
         }
         if !kept.matches(binding, terms) {
@@ -638,7 +652,46 @@ mod tests {
         let record = serde_json::from_str::<Value>(&good).unwrap();
         let payload = first["payload"].as_str().unwrap();
         let oversized = format!("{}.b.c.d.e", "a".repeat(MAX_PAYLOAD));
+        // A settlement with one part replaced, re-encoded, so every other part stays valid.
+        let parts: Vec<&str> = payload.split('.').collect();
+        let with = |index: usize, bytes: &[u8]| {
+            let mut parts = parts.clone();
+            let encoded = jose_rs::base64url::encode(bytes);
+            parts[index] = &encoded;
+            parts.join(".")
+        };
+        let header = header_for(id(5));
+        let reheader = |change: &dyn Fn(&mut Value)| {
+            let mut header = header.clone();
+            change(&mut header);
+            with(0, &serde_json::to_vec(&header).unwrap())
+        };
         let cases = [
+            ("payload", json!("a.b.c.d.e")),
+            ("payload", json!("YQ.YQ.YQ.YQ.YQ")),
+            (
+                "payload",
+                json!(reheader(&|h| h["kid"] = json!(id(9).to_string()))),
+            ),
+            (
+                "payload",
+                json!(reheader(&|h| h["alg"] = json!("RSA-OAEP"))),
+            ),
+            ("payload", json!(reheader(&|h| h["enc"] = json!("A128GCM")))),
+            ("payload", json!(reheader(&|h| h["ver"] = json!(2)))),
+            ("payload", json!(reheader(&|h| h["typ"] = json!("JWT")))),
+            ("payload", json!(reheader(&|h| h["zip"] = json!("DEF")))),
+            (
+                "payload",
+                json!(reheader(&|h| drop(
+                    h.as_object_mut().unwrap().remove("kid")
+                ))),
+            ),
+            ("payload", json!(with(0, b"[]"))),
+            ("payload", json!(with(1, &[0; 383]))),
+            ("payload", json!(with(2, &[0; 16]))),
+            ("payload", json!(with(3, b""))),
+            ("payload", json!(with(4, &[0; 15]))),
             ("id", json!(Uuid::nil())),
             ("payload", json!("")),
             ("payload", json!(oversized)),
