@@ -307,6 +307,24 @@ fn check_deadline(expires_at: u64, now: u64, replay: bool) -> Result<()> {
     Ok(())
 }
 
+/// The API's limit on a settlement payload.
+const MAX_PAYLOAD: usize = 16_384;
+
+/// Whether `id` and `payload` could be accepted: a non-nil ID and a compact JWE of five
+/// non-empty base64url parts within the API's size limit.
+fn is_request(id: Uuid, payload: &str) -> bool {
+    let parts: Vec<&str> = payload.split('.').collect();
+    !id.is_nil()
+        && payload.len() <= MAX_PAYLOAD
+        && parts.len() == 5
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
 /// The `{id, payload}` body for this payment: the retained one when an earlier attempt exists
 /// for the same terms, else a fresh operation, sealed and persisted before it is returned.
 /// Different terms never reuse an old ID, and are refused until the caller reconciles.
@@ -322,9 +340,15 @@ pub fn body(
     durable::create_private_dir(&dir)?;
     let path = dir.join(format!("{}.json", binding.payment_id));
     if path.exists() {
-        let kept: Retained = serde_json::from_str(&read_private(&path)?).map_err(|_| {
-            Error::usage(format!("{} is not a retained settlement", path.display()))
-        })?;
+        let unusable = || {
+            Error::usage(format!("{} is not a retained settlement", path.display())).with_hint(
+                "It was not replaced and nothing was sent. Reconcile with `voltage payments get`; remove the file only after you know the payment did not settle.",
+            )
+        };
+        let kept: Retained = serde_json::from_str(&read_private(&path)?).map_err(|_| unusable())?;
+        if !is_request(kept.id, &kept.payload) {
+            return Err(unusable());
+        }
         if !kept.matches(binding, terms) {
             return Err(Error::usage(
                 "An earlier settlement attempt for this payment used different terms",
@@ -595,6 +619,56 @@ mod tests {
         assert!(body(dir.path(), &binding(), &found, &preimage, near).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_malformed_retained_request_is_never_replaced_or_sent() {
+        let (found, preimage) = (terms_of(&payment()).unwrap(), Preimage::generate().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let first = body(dir.path(), &binding(), &found, &preimage, NOW).unwrap();
+        let path = dir
+            .path()
+            .join("settlements")
+            .join(format!("{}.json", id(4)));
+        let good = std::fs::read_to_string(&path).unwrap();
+        let record = serde_json::from_str::<Value>(&good).unwrap();
+        let payload = first["payload"].as_str().unwrap();
+        let oversized = format!("{}.b.c.d.e", "a".repeat(MAX_PAYLOAD));
+        let cases = [
+            ("id", json!(Uuid::nil())),
+            ("payload", json!("")),
+            ("payload", json!(oversized)),
+            ("payload", json!("a.b.c.d")),
+            ("payload", json!("a.b.c.d.e.f")),
+            ("payload", json!("a..c.d.e")),
+            ("payload", json!("a.b.c.d.e=")),
+            ("payload", json!(format!("{payload} "))),
+        ];
+        for (field, value) in cases {
+            let mut bad = record.clone();
+            bad[field] = value;
+            let bad = serde_json::to_string(&bad).unwrap();
+            std::fs::write(&path, &bad).unwrap();
+            let error = body(dir.path(), &binding(), &found, &preimage, NOW).unwrap_err();
+            assert!(
+                error.to_string().contains("not a retained settlement"),
+                "{bad}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        // The valid record is still retried byte for byte.
+        std::fs::write(&path, &good).unwrap();
+        assert_eq!(
+            body(dir.path(), &binding(), &found, &preimage, NOW).unwrap(),
+            first
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
+    }
+
     fn context() -> Context {
         Context {
             organization_id: id(1),
@@ -689,15 +763,15 @@ mod tests {
             });
             // Let the creator's earlier flushes pass; stop it at the one after the link.
             loop {
-                published.recv().unwrap();
+                published.recv_timeout(faults::BOUND).unwrap();
                 if record.exists() {
                     break;
                 }
-                resume.send(()).unwrap();
+                let _ = resume.send(());
             }
             // Another caller finds the record, confirms it, and gets the retained request.
             let other = body(dir.path(), &binding(), &found, &preimage, NOW);
-            resume.send(()).unwrap();
+            let _ = resume.send(());
             (creator.join().unwrap(), other.unwrap())
         });
         let error = creator.unwrap_err();

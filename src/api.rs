@@ -1371,7 +1371,7 @@ fn reserve_hold_hash(settings: &Settings, body: &Value, id: Uuid) -> Result<()> 
         let previous = read_private(&path)?;
         if previous.trim() == id.to_string() {
             // An earlier attempt may have failed to flush this file; confirm it now.
-            return durable::resync(&path);
+            return durable::resync(&path).map_err(|error| error.with_hint(retry_hint(id)));
         }
         return Err(Error::usage(
             "This payment hash already backs another hold invoice; a preimage must never be reused",
@@ -1384,10 +1384,16 @@ fn reserve_hold_hash(settings: &Settings, body: &Value, id: Uuid) -> Result<()> 
         // A failed directory flush keeps the record. The retry finds it and confirms it,
         // and a concurrent caller with the same ID may already have done so.
         if path.exists() {
-            return error.and_hint("The reservation was kept. Run the same command again.");
+            return error.with_hint(retry_hint(id));
         }
         error
     })
+}
+
+/// A kept reservation belongs to this payment ID. Repeating the command without `--id` draws
+/// a new ID, which the reservation then refuses, so the hint names the ID to repeat.
+fn retry_hint(id: Uuid) -> String {
+    format!("The reservation was kept for payment {id}. Run the same command again with --id {id}.")
 }
 
 /// Record an ID-bearing mutation before submission so an ambiguous outcome can be reconciled.
@@ -2745,26 +2751,54 @@ mod tests {
             });
             // Let the creator's earlier flushes pass; stop it at the one after the link.
             loop {
-                published.recv().unwrap();
+                published.recv_timeout(faults::BOUND).unwrap();
                 if record.exists() {
                     break;
                 }
-                resume.send(()).unwrap();
+                let _ = resume.send(());
             }
             // The same payment ID, retrying elsewhere, confirms the record and may go on.
             reserve_hold_hash(&settings, &body, first).unwrap();
             // Another invoice still may not take the hash.
             let refused = reserve_hold_hash(&settings, &body, other).unwrap_err();
             assert!(refused.to_string().contains("already backs another"));
-            resume.send(()).unwrap();
+            let _ = resume.send(());
             creator.join().unwrap()
         });
         let error = creator.unwrap_err();
         assert!(error.to_string().contains("Cannot flush"), "{error}");
-        assert!(error.hint.as_deref().unwrap().contains("kept"));
+        let hint = error.hint.as_deref().unwrap();
+        assert!(
+            hint.contains("kept") && hint.contains(&format!("--id {first}")),
+            "{hint}"
+        );
         assert_eq!(std::fs::read_to_string(&record).unwrap(), first.to_string());
         // The creator's own retry and a later process find the same record.
         reserve_hold_hash(&settings, &body, first).unwrap();
         assert!(reserve_hold_hash(&settings, &body, other).is_err());
+    }
+
+    /// A generated ID is unknown to the user, so the error of a kept reservation names it:
+    /// repeating the command without `--id` would draw another ID, which is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_reservation_names_a_generated_id_and_refuses_a_different_one() {
+        use crate::durable::faults;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+        let hash = "cd".repeat(32);
+        let body = json!({"payment_hash": hash});
+        let record = dir.path().join(HOLD_HASH_DIR).join(format!("{hash}.json"));
+        let generated = Uuid::new_v4();
+        faults::fail_directory_after_publishing(Some(record));
+        let error = reserve_hold_hash(&settings, &body, generated).unwrap_err();
+        faults::fail_directory_after_publishing(None);
+        let hint = error.hint.unwrap();
+        assert!(hint.contains(&format!("--id {generated}")), "{hint}");
+        let refused = reserve_hold_hash(&settings, &body, Uuid::new_v4()).unwrap_err();
+        assert!(refused.to_string().contains("already backs another"));
+        reserve_hold_hash(&settings, &body, generated).unwrap();
     }
 }
