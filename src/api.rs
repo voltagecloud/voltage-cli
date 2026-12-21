@@ -15,7 +15,7 @@ use crate::{
         API_URL, EXECUTE_VARIABLE, Scope, Settings, Source, new_private, private_dir, read_private,
         read_secret, shell_word,
     },
-    dry_run,
+    dry_run, durable,
     error::{CredentialSources, ErrorDetail, ErrorKind, ResponseLimit},
     input::{PaginationMode, Request},
     output::{Envelope, LiveScreen, NextStep, Outcome, Output},
@@ -1306,14 +1306,15 @@ fn reserve_hold_hash(settings: &Settings, body: &Value, id: Uuid) -> Result<()> 
     else {
         return Ok(());
     };
-    private_dir(&settings.dir)?;
+    durable::create_private_dir(&settings.dir)?;
     let dir = settings.dir.join(HOLD_HASH_DIR);
-    private_dir(&dir)?;
+    durable::create_private_dir(&dir)?;
     let path = dir.join(format!("{}.json", hash.to_ascii_lowercase()));
     if path.exists() {
         let previous = read_private(&path)?;
         if previous.trim() == id.to_string() {
-            return Ok(());
+            // An earlier attempt may have failed to flush this file; confirm it now.
+            return durable::resync(&path);
         }
         return Err(Error::usage(
             "This payment hash already backs another hold invoice; a preimage must never be reused",
@@ -1322,10 +1323,7 @@ fn reserve_hold_hash(settings: &Settings, body: &Value, id: Uuid) -> Result<()> 
             "Create a new file with `voltage payments generate-preimage` for each invoice.",
         ));
     }
-    let mut file = new_private(&path)?;
-    file.write_all(id.to_string().as_bytes())?;
-    file.sync_all()?;
-    Ok(())
+    durable::create_new(&path, id.to_string().as_bytes())
 }
 
 /// Record an ID-bearing mutation before submission so an ambiguous outcome can be reconciled.
