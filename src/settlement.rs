@@ -4,11 +4,7 @@
 //! Nothing here prints, logs, or stores the preimage. The HTTP body carries only a fresh
 //! operation `id` and the ciphertext, which only Voltage's settlement key can open.
 
-use crate::{
-    Error, Result,
-    config::{new_private, private_dir, read_private},
-    preimage::Preimage,
-};
+use crate::{Error, Result, config::read_private, durable, preimage::Preimage};
 use jose_rs::{JoseHeader, JweAlgorithm, JweEncryption, jwe::compact, jwk};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -182,6 +178,51 @@ pub fn terms(payment: &Value, binding: &Binding, payment_hash: &str) -> Result<T
     })
 }
 
+/// Room for the encrypted object: six UUIDs, a hash, a deadline, and the preimage take about 550
+/// bytes. A fixed buffer never reallocates, so no plaintext is ever left in freed memory.
+const PLAINTEXT_CAPACITY: usize = 1024;
+
+/// The context and the preimage as one JSON object, borrowed rather than copied.
+#[derive(Serialize)]
+struct Plain<'a> {
+    #[serde(flatten)]
+    context: &'a Context,
+    preimage: &'a str,
+}
+
+/// A zeroizing buffer of fixed size that refuses to grow.
+struct Fixed(Zeroizing<Vec<u8>>);
+
+impl Write for Fixed {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > PLAINTEXT_CAPACITY - self.0.len() {
+            return Err(std::io::Error::other("settlement plaintext is too large"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialize the encrypted object straight from the zeroizing hex into a zeroizing buffer
+/// allocated once at its final size: the preimage never sits in an ordinary `String`,
+/// `Value`, or `Vec`.
+fn plaintext(context: &Context, preimage_hex: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let mut buffer = Fixed(Zeroizing::new(Vec::with_capacity(PLAINTEXT_CAPACITY)));
+    serde_json::to_writer(
+        &mut buffer,
+        &Plain {
+            context,
+            preimage: preimage_hex,
+        },
+    )
+    .map_err(|_| Error::usage("The settlement is too large to encrypt"))?;
+    Ok(buffer.0)
+}
+
 /// Encrypt the settlement for `terms` as a compact JWE v1 string.
 pub fn seal(
     binding: &Binding,
@@ -206,19 +247,20 @@ pub fn seal(
         return Err(refused("not an RSA-3072 key"));
     }
     key.alg = Some("RSA-OAEP-256".to_owned());
-    let mut object = serde_json::to_value(Context {
-        organization_id: binding.organization_id,
-        environment_id: binding.environment_id,
-        wallet_id: terms.wallet_id,
-        payment_id: binding.payment_id,
-        operation: "settle",
-        operation_id,
-        payment_hash: terms.payment_hash.clone(),
-        key_id: terms.key_id,
-        operation_expires_at: terms.expires_at,
-    })?;
-    object["preimage"] = Value::from(preimage.hex().as_str());
-    let plaintext = Zeroizing::new(serde_json::to_vec(&object)?);
+    let plaintext = plaintext(
+        &Context {
+            organization_id: binding.organization_id,
+            environment_id: binding.environment_id,
+            wallet_id: terms.wallet_id,
+            payment_id: binding.payment_id,
+            operation: "settle",
+            operation_id,
+            payment_hash: terms.payment_hash.clone(),
+            key_id: terms.key_id,
+            operation_expires_at: terms.expires_at,
+        },
+        &preimage.hex(),
+    )?;
     let mut header = JoseHeader::for_jwe(JweAlgorithm::RsaOaep256, JweEncryption::A256GCM);
     header.kid = Some(terms.key_id.to_string());
     header.typ = Some("application/vnd.voltage.hold-settlement+jwe".to_owned());
@@ -275,9 +317,9 @@ pub fn body(
     preimage: &Preimage,
     now: u64,
 ) -> Result<Value> {
-    private_dir(dir)?;
+    durable::create_private_dir(dir)?;
     let dir = dir.join(RETAINED_DIR);
-    private_dir(&dir)?;
+    durable::create_private_dir(&dir)?;
     let path = dir.join(format!("{}.json", binding.payment_id));
     if path.exists() {
         let kept: Retained = serde_json::from_str(&read_private(&path)?).map_err(|_| {
@@ -293,6 +335,8 @@ pub fn body(
             )));
         }
         check_deadline(terms.expires_at, now, true)?;
+        // An earlier attempt may have failed to flush this file; confirm it before sending.
+        durable::resync(&path)?;
         return Ok(json!({"id": kept.id, "payload": kept.payload}));
     }
     check_deadline(terms.expires_at, now, false)?;
@@ -310,9 +354,7 @@ pub fn body(
         key_id: terms.key_id,
         operation_expires_at: terms.expires_at,
     };
-    let mut file = new_private(&path)?;
-    file.write_all(&serde_json::to_vec(&record)?)?;
-    file.sync_all()?;
+    durable::create_new(&path, &serde_json::to_vec(&record)?)?;
     Ok(json!({"id": id, "payload": payload}))
 }
 
@@ -490,6 +532,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_retry_reuses_the_retained_request_and_changed_terms_are_refused() {
         let (found, preimage) = (terms_of(&payment()).unwrap(), Preimage::generate().unwrap());
@@ -549,5 +592,74 @@ mod tests {
         )
         .unwrap();
         assert!(body(dir.path(), &binding(), &found, &preimage, near).is_err());
+    }
+
+    fn context() -> Context {
+        Context {
+            organization_id: id(1),
+            environment_id: id(2),
+            wallet_id: id(3),
+            payment_id: id(4),
+            operation: "settle",
+            operation_id: id(6),
+            payment_hash: "ab".repeat(32),
+            key_id: id(5),
+            operation_expires_at: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn the_plaintext_is_one_object_in_a_buffer_that_never_grows() {
+        let hex = "01".repeat(32);
+        let bytes = plaintext(&context(), &hex).unwrap();
+        let object: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(object["preimage"], hex);
+        assert_eq!(object["operation"], "settle");
+        assert_eq!(object["payment_id"], id(4).to_string());
+        assert_eq!(object["operation_expires_at"], u64::MAX);
+        assert_eq!(object.as_object().unwrap().len(), 10);
+        // Worst-case fields fit with room to spare, and the allocation is the original one.
+        assert!(bytes.len() < PLAINTEXT_CAPACITY - 100, "{}", bytes.len());
+        assert_eq!(bytes.capacity(), PLAINTEXT_CAPACITY);
+        // Anything larger is refused rather than moved into a bigger buffer.
+        let error = plaintext(&context(), &"0".repeat(PLAINTEXT_CAPACITY)).unwrap_err();
+        assert!(error.to_string().contains("too large"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retained_request_survives_flush_failures_and_is_flushed_again_on_retry() {
+        use crate::durable::faults::{self, Kind};
+        use std::os::unix::fs::PermissionsExt;
+        let (found, preimage) = (terms_of(&payment()).unwrap(), Preimage::generate().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let record = dir
+            .path()
+            .join("settlements")
+            .join(format!("{}.json", id(4)));
+        // A failed flush stops before anything can be sent and leaves no record.
+        for kind in [Kind::File, Kind::Directory] {
+            faults::set(Some(kind));
+            let error = body(dir.path(), &binding(), &found, &preimage, NOW).unwrap_err();
+            assert!(error.to_string().contains("Cannot flush"), "{kind:?}");
+            assert!(!record.exists(), "{kind:?}");
+        }
+        faults::set(None);
+        let first = body(dir.path(), &binding(), &found, &preimage, NOW).unwrap();
+        // An existing record whose flush fails is not sent until a retry flushes it.
+        for kind in [Kind::File, Kind::Directory] {
+            faults::set(Some(kind));
+            assert!(
+                body(dir.path(), &binding(), &found, &preimage, NOW).is_err(),
+                "{kind:?}"
+            );
+        }
+        faults::set(None);
+        // After a restart the same bytes come back.
+        assert_eq!(
+            body(dir.path(), &binding(), &found, &preimage, NOW).unwrap(),
+            first
+        );
     }
 }

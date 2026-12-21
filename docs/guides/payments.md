@@ -68,6 +68,11 @@ the bytes as 64 hex digits. The command prints only the SHA-256 hash, so the
 preimage never reaches your terminal, logs or JSON output. Without `--execute`
 it only previews the path.
 
+Preimage files need owner-only access that the CLI can set and check, which it can do
+on Linux and macOS (and in WSL). On native Windows it cannot guarantee that, so
+`generate-preimage` and every `--preimage-file` use refuse with an error rather than
+write or read a file with weaker protection. Hold invoices are not available there.
+
 ```sh
 voltage payments generate-preimage --output-file hold-1.preimage --execute
 voltage payments receive --profile staging --wallet WALLET_ID --currency btc \
