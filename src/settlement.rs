@@ -223,6 +223,21 @@ fn plaintext(context: &Context, preimage_hex: &str) -> Result<Zeroizing<Vec<u8>>
     Ok(buffer.0)
 }
 
+/// The claims a settlement of this operation carries, apart from the preimage.
+fn context(binding: &Binding, terms: &Terms, operation_id: Uuid) -> Context {
+    Context {
+        organization_id: binding.organization_id,
+        environment_id: binding.environment_id,
+        wallet_id: terms.wallet_id,
+        payment_id: binding.payment_id,
+        operation: "settle",
+        operation_id,
+        payment_hash: terms.payment_hash.clone(),
+        key_id: terms.key_id,
+        operation_expires_at: terms.expires_at,
+    }
+}
+
 /// Encrypt the settlement for `terms` as a compact JWE v1 string.
 pub fn seal(
     binding: &Binding,
@@ -247,20 +262,7 @@ pub fn seal(
         return Err(refused("not an RSA-3072 key"));
     }
     key.alg = Some("RSA-OAEP-256".to_owned());
-    let plaintext = plaintext(
-        &Context {
-            organization_id: binding.organization_id,
-            environment_id: binding.environment_id,
-            wallet_id: terms.wallet_id,
-            payment_id: binding.payment_id,
-            operation: "settle",
-            operation_id,
-            payment_hash: terms.payment_hash.clone(),
-            key_id: terms.key_id,
-            operation_expires_at: terms.expires_at,
-        },
-        &preimage.hex(),
-    )?;
+    let plaintext = plaintext(&context(binding, terms, operation_id), &preimage.hex())?;
     let mut header = JoseHeader::for_jwe(JweAlgorithm::RsaOaep256, JweEncryption::A256GCM);
     header.kid = Some(terms.key_id.to_string());
     header.typ = Some("application/vnd.voltage.hold-settlement+jwe".to_owned());
@@ -315,7 +317,8 @@ const MAX_PAYLOAD: usize = 16_384;
 /// protected header is exactly the v1 header for that key, whose wrapped key, IV and tag have
 /// the lengths of RSA-3072 OAEP and A256GCM, and whose ciphertext is not empty. Nothing is
 /// decrypted, so this does not authenticate the ciphertext.
-fn is_request(id: Uuid, payload: &str, key_id: Uuid) -> bool {
+fn is_request(binding: &Binding, terms: &Terms, id: Uuid, payload: &str) -> bool {
+    let key_id = terms.key_id;
     let parts: Vec<&str> = payload.split('.').collect();
     if id.is_nil() || payload.len() > MAX_PAYLOAD || parts.len() != 5 {
         return false;
@@ -330,7 +333,16 @@ fn is_request(id: Uuid, payload: &str, key_id: Uuid) -> bool {
     let header = serde_json::from_slice::<Value>(&bytes[0]).ok();
     header == Some(header_for(key_id))
         && (bytes[1].len(), bytes[2].len(), bytes[4].len()) == (384, 12, 16)
-        && !bytes[3].is_empty()
+        && Some(bytes[3].len()) == sealed_length(binding, terms, id)
+}
+
+/// The ciphertext length of a settlement for this operation: A256GCM keeps the plaintext's
+/// length, and the claims serialize deterministically, so a placeholder of the preimage's
+/// length gives the exact size without touching the secret.
+fn sealed_length(binding: &Binding, terms: &Terms, id: Uuid) -> Option<usize> {
+    plaintext(&context(binding, terms, id), &"0".repeat(64))
+        .ok()
+        .map(|bytes| bytes.len())
 }
 
 /// The protected header of a settlement sealed for `key_id`.
@@ -360,9 +372,6 @@ pub fn body(
             )
         };
         let kept: Retained = serde_json::from_str(&read_private(&path)?).map_err(|_| unusable())?;
-        if !is_request(kept.id, &kept.payload, kept.key_id) {
-            return Err(unusable());
-        }
         if !kept.matches(binding, terms) {
             return Err(Error::usage(
                 "An earlier settlement attempt for this payment used different terms",
@@ -371,6 +380,10 @@ pub fn body(
                 "Reconcile it with `voltage payments get`. {} holds the earlier request; remove it only after you know it did not settle.",
                 path.display()
             )));
+        }
+        // Only a record for these terms can be sized against them.
+        if !is_request(binding, terms, kept.id, &kept.payload) {
+            return Err(unusable());
         }
         check_deadline(terms.expires_at, now, true)?;
         // An earlier attempt may have failed to flush this file; confirm it before sending.
@@ -661,6 +674,7 @@ mod tests {
             parts.join(".")
         };
         let header = header_for(id(5));
+        let sealed = jose_rs::base64url::decode(parts[3]).unwrap();
         let reheader = |change: &dyn Fn(&mut Value)| {
             let mut header = header.clone();
             change(&mut header);
@@ -691,6 +705,9 @@ mod tests {
             ("payload", json!(with(1, &[0; 383]))),
             ("payload", json!(with(2, &[0; 16]))),
             ("payload", json!(with(3, b""))),
+            ("payload", json!(with(3, &[0]))),
+            ("payload", json!(with(3, &vec![0; sealed.len() - 1]))),
+            ("payload", json!(with(3, &vec![0; sealed.len() + 1]))),
             ("payload", json!(with(4, &[0; 15]))),
             ("id", json!(Uuid::nil())),
             ("payload", json!("")),
