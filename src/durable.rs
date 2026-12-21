@@ -73,11 +73,29 @@ pub fn resync(path: &Path) -> Result<()> {
     sync_dir(parent_of(path))
 }
 
+/// Whether this process may add entries to `dir`, so it could have created something there.
+fn could_hold_entries(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(dir.as_os_str().as_bytes()).is_ok_and(|path| {
+            // SAFETY: `path` is a valid NUL-terminated string for the whole call.
+            unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
 /// Create or verify an owner-only directory, then flush it and every directory above it.
 /// A retry cannot tell which directories an earlier attempt created, nor which flush failed,
 /// so each attempt flushes the whole chain up to the root: the entry of each directory lives
 /// in the one above. A directory above that cannot be read is skipped, because this process
-/// could not have created anything inside it.
+/// could not have created anything inside it: a directory this process may write to is never
+/// skipped, whatever its mode says about reading, so mode 0300 cannot hide a failed flush.
 pub fn create_private_dir(path: &Path) -> Result<()> {
     require_private_files("A private directory")?;
     private_dir(path)?;
@@ -85,7 +103,7 @@ pub fn create_private_dir(path: &Path) -> Result<()> {
         .map_err(|error| Error::usage(format!("Cannot resolve {}: {error}", path.display())))?;
     for (depth, dir) in real.ancestors().enumerate() {
         match sync_dir(dir) {
-            Err(_) if depth > 0 && fs::read_dir(dir).is_err() => {}
+            Err(_) if depth > 0 && !could_hold_entries(dir) => {}
             result => result?,
         }
     }
@@ -127,6 +145,10 @@ pub(crate) mod faults {
         path::{Path, PathBuf},
         sync::mpsc::{Receiver, Sender},
     };
+
+    /// The longest either side of a paused flush waits for the other, so a failing test ends
+    /// with an error instead of a hang, and a paused flush always goes on by itself.
+    pub(crate) const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum Kind {
@@ -182,7 +204,7 @@ pub(crate) mod faults {
         PAUSE.with(|pause| {
             if let Some((reached, resume)) = &*pause.borrow() {
                 let _ = reached.send(());
-                let _ = resume.recv();
+                let _ = resume.recv_timeout(BOUND);
             }
         });
         let published =
@@ -275,11 +297,11 @@ mod tests {
                 create_new(&path, b"data")
             });
             // The creator has linked the file and is about to flush its directory.
-            published.recv().unwrap();
+            published.recv_timeout(faults::BOUND).unwrap();
             assert_eq!(fs::read(&path).unwrap(), b"data");
             // Another caller recovers the file, flushes it, and goes on to use it.
             resync(&path).unwrap();
-            resume.send(()).unwrap();
+            let _ = resume.send(());
             creator.join().unwrap()
         });
         assert!(creator.is_err());
@@ -317,6 +339,25 @@ mod tests {
             fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn a_write_only_directory_is_not_skipped_and_the_flush_must_succeed() {
+        // Mode 0300 can be written and searched but not opened for reading, so its flush
+        // fails without the directory being unwritable.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = root();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o300)).unwrap();
+        let nested = locked.join("child");
+        let result = create_private_dir(&nested);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("Cannot flush"), "{error}");
+        create_private_dir(&nested).unwrap();
     }
 
     #[test]
