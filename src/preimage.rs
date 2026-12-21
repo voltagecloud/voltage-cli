@@ -80,27 +80,32 @@ impl Preimage {
 
     /// Persist a new file before use: exclusive creation with owner-only permissions, never
     /// replacing an existing path. The content and the directory entry are flushed to disk
-    /// before the hash may be shown, and a flush failure is an error that leaves no file.
+    /// before the hash may be shown, and a failed flush is an error. A file whose directory flush failed is kept.
     pub fn write_new(&self, path: &Path) -> Result<()> {
         check_directory(path)?;
         // One allocation, so growing the line never leaves an unzeroed copy of the secret.
         let mut line = Zeroizing::new(String::with_capacity(PREIMAGE_BYTES * 2 + 1));
         line.push_str(&self.hex());
         line.push('\n');
-        create_new(path, line.as_bytes()).map_err(|error| refusal(path, error))
+        if path.symlink_metadata().is_ok() {
+            return Err(refusal(path));
+        }
+        create_new(path, line.as_bytes()).map_err(|error| {
+            if path.symlink_metadata().is_err() {
+                return error;
+            }
+            // Published but not confirmed on disk, and kept. No hash was shown for it.
+            error.and_hint("Its hash was not shown. Delete the file and run the command again, or use a new path.")
+        })
     }
 }
 
-fn refusal(path: &Path, error: Error) -> Error {
-    if path.symlink_metadata().is_ok() {
-        Error::usage(format!(
-            "{} already exists; a preimage file is never overwritten",
-            path.display()
-        ))
-        .with_hint("Pass a path that does not exist yet. Every invoice needs its own preimage.")
-    } else {
-        error
-    }
+fn refusal(path: &Path) -> Error {
+    Error::usage(format!(
+        "{} already exists; a preimage file is never overwritten",
+        path.display()
+    ))
+    .with_hint("Pass a path that does not exist yet. Every invoice needs its own preimage.")
 }
 
 /// The containing directory must belong to the current user and be closed to everyone else's
@@ -160,7 +165,7 @@ struct Described<'a> {
 pub fn check_new(path: &Path) -> Result<()> {
     check_directory(path)?;
     if path.symlink_metadata().is_ok() {
-        return Err(refusal(path, Error::usage("")));
+        return Err(refusal(path));
     }
     Ok(())
 }
@@ -343,25 +348,57 @@ mod tests {
     }
 
     #[test]
-    fn a_flush_failure_is_an_error_that_leaves_no_file_and_a_retry_works() {
+    fn a_failed_file_flush_leaves_no_file_and_a_retry_works() {
         use crate::durable::faults::{self, Kind};
         let dir = private_dir();
         let path = dir.path().join("preimage");
         let preimage = Preimage::generate().unwrap();
-        for kind in [Kind::File, Kind::Directory] {
-            faults::set(Some(kind));
-            let error = preimage.write_new(&path).unwrap_err().to_string();
-            assert!(error.contains("Cannot flush"), "{error}");
-            assert!(
-                fs::read_dir(dir.path()).unwrap().next().is_none(),
-                "{kind:?}"
-            );
-        }
+        faults::set(Some(Kind::File));
+        let error = preimage.write_new(&path).unwrap_err().to_string();
+        assert!(error.contains("Cannot flush"), "{error}");
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
         faults::set(None);
         preimage.write_new(&path).unwrap();
         assert_eq!(
             Preimage::read(&path).unwrap().payment_hash(),
             preimage.payment_hash()
+        );
+    }
+
+    #[test]
+    fn a_failed_directory_flush_keeps_the_file_and_it_can_be_confirmed_or_replaced_at_a_new_path() {
+        use crate::durable::{
+            faults::{self, Kind},
+            resync,
+        };
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        let preimage = Preimage::generate().unwrap();
+        faults::set(Some(Kind::Directory));
+        let error = preimage.write_new(&path).unwrap_err();
+        assert!(error.to_string().contains("Cannot flush"), "{error}");
+        assert!(
+            error
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("hash was not shown")
+        );
+        // Kept whole, so another caller that found it is not left with nothing.
+        assert_eq!(Preimage::read(&path).unwrap().hex(), preimage.hex());
+        // A second attempt at the same path never replaces it.
+        let again = Preimage::generate().unwrap();
+        let error = again.write_new(&path).unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(Preimage::read(&path).unwrap().hex(), preimage.hex());
+        assert!(resync(&path).is_err());
+        faults::set(None);
+        resync(&path).unwrap();
+        let fresh = dir.path().join("second");
+        again.write_new(&fresh).unwrap();
+        assert_eq!(
+            Preimage::read(&fresh).unwrap().payment_hash(),
+            again.payment_hash()
         );
     }
 
