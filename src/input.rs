@@ -4,6 +4,8 @@
 //! including unknown extension fields and exact numbers, and only checked for the facts
 //! the CLI relies on: identity, scope agreement, and whether the change is consequential.
 
+mod hold;
+
 use crate::{
     Error, Result,
     cli::{
@@ -71,9 +73,20 @@ impl Request {
         let operation = invocation.operation;
         let body = body(invocation, scope, raw)?;
         let body_id = body.as_ref().and_then(|body| RawPayload(body).id());
+        let query = query(operation, &invocation.filters, &invocation.query, scope)?;
+        if invocation.all_orgs && paged_wallets(&query) {
+            return Err(Error::usage(
+                "Wallet pagination and page filters require a single organization",
+            ));
+        }
         Ok(Self {
-            path: path(operation, invocation.resource_id, scope)?,
-            query: query(operation, &invocation.filters, &invocation.query, scope)?,
+            path: path(
+                operation,
+                invocation.resource_id,
+                scope,
+                invocation.hold_scope.as_deref(),
+            )?,
+            query,
             body,
             body_id,
             resource_id: body_id.or(invocation.resource_id),
@@ -84,7 +97,7 @@ impl Request {
     /// No flag, `--query` override, or body applies.
     pub fn scoped(operation: &Operation, scope: &Scope) -> Result<Self> {
         Ok(Self {
-            path: path(operation, None, scope)?,
+            path: path(operation, None, scope, None)?,
             query: query(operation, &[], &[], scope)?,
             body: None,
             body_id: None,
@@ -133,7 +146,10 @@ impl Request {
         operation.method == Method::Delete
             || matches!(
                 operation.id,
-                OperationId::CreateTreasuryMovement | OperationId::GenerateWebhookKey
+                OperationId::CreateTreasuryMovement
+                    | OperationId::GenerateWebhookKey
+                    | OperationId::CancelPayment
+                    | OperationId::SettlePayment
             )
             || (operation.id == OperationId::CreatePayment
                 && !payload.is_some_and(|payload| payload.is_receive()))
@@ -279,6 +295,8 @@ struct ReceiveBody {
     id: Uuid,
     wallet_id: Uuid,
     payment_kind: ReceiveKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payment_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     amount: Option<Amount>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -496,7 +514,7 @@ fn send_target(flags: &PaymentFlags) -> Result<SendTarget> {
             ));
         }
     };
-    if flags.kind.is_some() || flags.expiration.is_some() {
+    if flags.kind.is_some() || flags.expiration.is_some() || flags.payment_hash.is_some() {
         return Err(Error::usage("Send commands do not accept receive flags"));
     }
     if matches!(destination, SendDestination::Onchain { .. }) && flags.amount.is_none() {
@@ -531,6 +549,7 @@ fn receive(
         id: new_id(flags.id),
         wallet_id: wallet,
         payment_kind: kind,
+        payment_hash: flags.payment_hash.clone(),
         currency: amount.is_none().then_some(currency),
         amount,
         expiration: flags.expiration,
@@ -715,6 +734,7 @@ fn check_payload(
     payload: RawPayload<'_>,
     scope: &Scope,
 ) -> Result<()> {
+    hold::validate(operation.id, payload)?;
     if let Some(id) = payload.text("id") {
         parse_uuid(id)?;
     }
@@ -764,13 +784,25 @@ fn check_payload(
 }
 
 /// Substitute every path placeholder from the positional target or the scope.
-fn path(operation: &Operation, resource_id: Option<Uuid>, scope: &Scope) -> Result<String> {
+fn path(
+    operation: &Operation,
+    resource_id: Option<Uuid>,
+    scope: &Scope,
+    hold_scope: Option<&str>,
+) -> Result<String> {
     let mut path = operation.path.clone();
     for parameter in operation
         .parameters
         .iter()
         .filter(|parameter| parameter.location == ParameterLocation::Path)
     {
+        if parameter.name == "scope" {
+            let value = hold_scope
+                .filter(|s| parameter.values.iter().any(|v| v == s))
+                .ok_or_else(|| Error::usage("Use --scope wallet or --scope line_of_credit"))?;
+            path = path.replace("{scope}", value);
+            continue;
+        }
         let is_target = operation
             .target
             .is_some_and(|target| target.parameter_name() == parameter.name);
@@ -858,6 +890,9 @@ fn query(
             serialize_query(parameter, &contract_value(parameter, value)?, &mut pairs)?;
         }
     }
+    if operation.id.lists_all_organizations() && !paged_wallets(&pairs) {
+        return Ok(pairs);
+    }
     if operation.has_parameter(PAGINATION_PARAMETER)
         && !pairs
             .iter()
@@ -869,6 +904,14 @@ fn query(
         ));
     }
     Ok(pairs)
+}
+
+/// Omit pagination for ordinary wallet reads, which return a complete array.
+/// The API ignores the other wallet filters unless cursor paging is requested.
+fn paged_wallets(pairs: &[(String, String)]) -> bool {
+    pairs
+        .iter()
+        .any(|(name, _)| !matches!(name.as_str(), "environment_id" | "inactive"))
 }
 
 /// A `--query` value for a closed parameter, spelled as the contract spells it.
@@ -929,6 +972,19 @@ mod tests {
             webhook: None,
             account: None,
         }
+    }
+
+    #[test]
+    fn wallet_pages_are_opt_in_and_single_organization() {
+        let ordinary = build(&["wallets", "list", "--inactive", "true"]).unwrap();
+        assert!(!paged_wallets(&ordinary.query));
+        let filtered = build(&["wallets", "list", "--network", "mutinynet"]).unwrap();
+        assert!(
+            filtered
+                .query
+                .contains(&("pagination".into(), "cursor".into()))
+        );
+        assert!(build(&["wallets", "list", "--limit", "5", "--all-orgs"]).is_err());
     }
 
     fn build(args: &[&str]) -> Result<Request> {
@@ -1552,6 +1608,26 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn hold_creation_settings_require_one_explicit_resource_scope() {
+        let args = ["voltage", "payments", "hold-settings", "get", WALLET];
+        assert!(Invocation::try_parse_from(args).is_err());
+        for name in ["organization", "../other", "Wallet"] {
+            assert!(Invocation::try_parse_from(args.into_iter().chain(["--scope", name])).is_err());
+        }
+        for name in ["wallet", "line_of_credit"] {
+            let request =
+                build(&["payments", "hold-settings", "get", WALLET, "--scope", name]).unwrap();
+            assert_eq!(
+                request.path,
+                format!(
+                    "/organizations/{ORG}/environments/{ENV}/hold_invoice_settings/{name}/{WALLET}"
+                )
+            );
+        }
+        assert!(Request::scoped(operation(OperationId::GetHoldInvoiceSettings), &scope()).is_err());
     }
 
     #[test]

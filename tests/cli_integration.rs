@@ -665,6 +665,8 @@ fn receive_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
     for op in OPERATIONS.iter() {
+        // Return the mock server to its pool with a fresh Tokio task budget.
+        tokio::task::yield_now().await;
         let (server, dir) = fixture().await;
         let target = if op.target == Some(ResourceTarget::WalletId) {
             WALLET
@@ -682,8 +684,16 @@ async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
             .replace("{line_id}", RESOURCE)
             .replace("{bill_id}", RESOURCE)
             .replace("{delivery_id}", RESOURCE)
-            .replace("{session_id}", RESOURCE);
-        let body = if op.id == OperationId::CreateWallet {
+            .replace("{session_id}", RESOURCE)
+            .replace("{scope}", "line_of_credit")
+            .replace("{resource_id}", RESOURCE);
+        let body = if op.id == OperationId::SetHoldInvoicePreference {
+            json!({"enabled":false})
+        } else if op.id == OperationId::SettlePayment {
+            json!({"operation_id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"})
+        } else if op.id == OperationId::CancelPayment {
+            json!({"operation_id":RESOURCE})
+        } else if op.id == OperationId::CreateWallet {
             json!({"id":RESOURCE,"environment_id":ENV,"line_of_credit_id":RESOURCE,"name":"wallet","network":"mutinynet","limit":0})
         } else {
             json!({"id":RESOURCE,"wallet_id":WALLET,"currency":"btc","type":"bolt11","data":{"payment_request":"example","amount":{"currency":"btc","amount":9223372036854775807i64}},"extension":{"preserved":true}})
@@ -723,6 +733,9 @@ async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
             .args(["--org", ORG, "--env", ENV, "--show-secrets"]);
         if op.target.is_some() {
             cmd.arg(target);
+        }
+        if op.has_parameter("scope") {
+            cmd.args(["--scope", "line_of_credit"]);
         }
         if op.path.contains("{webhook_id}") && op.target != Some(ResourceTarget::WebhookId) {
             cmd.args(["--webhook", RESOURCE]);
@@ -7676,6 +7689,7 @@ fn placeholder(word: &str) -> &str {
     match word {
         "BOLT11_INVOICE" => EXAMPLE_INVOICE,
         "DEPLOYMENT" => "usdc:solana_devnet:4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU:6",
+        "PAYMENT_HASH" => "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "BITCOIN_ADDRESS" => "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
         id if id.ends_with("_ID") && id.chars().all(|c| c.is_ascii_uppercase() || c == '_') => {
             RESOURCE
@@ -7686,14 +7700,20 @@ fn placeholder(word: &str) -> &str {
 
 /// Request bodies for the files the documented and help `--data` examples name, just
 /// complete enough for local validation. A new `@FILE` in an example needs a body here.
-fn data_stubs() -> [(&'static str, Value); 8] {
+fn data_stubs() -> [(&'static str, Value); 11] {
     [
         (
             "payment.json",
             json!({"id": RESOURCE, "wallet_id": WALLET, "currency": "btc", "type": "bolt11",
                    "data": {"payment_request": EXAMPLE_INVOICE}}),
         ),
-        ("policies.json", json!({})),
+        (
+            "settle.json",
+            json!({"operation_id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"}),
+        ),
+        ("cancel.json", json!({"operation_id":RESOURCE})),
+        ("policies.json", json!({"max_active_hold_invoices":80})),
+        ("preference.json", json!({"enabled":false})),
         (
             "test-delivery.json",
             json!({"delivery_id": RESOURCE, "payload": {"type": "test",
@@ -8701,4 +8721,109 @@ async fn wallet_page_failures_do_not_produce_a_shortlist() {
         assert!(stderr(&result).contains(message), "{}", stderr(&result));
         assert!(!stdout(&result).contains("shortlist"));
     }
+}
+
+#[tokio::test]
+async fn hold_invoice_uses_hash_and_waits_for_the_invoice() {
+    let (server, dir) = fixture().await;
+    let hash = "ab".repeat(32);
+    let expected = json!({"id":RESOURCE, "wallet_id":WALLET, "payment_kind":"bolt11hold",
+        "payment_hash":hash, "amount":{"currency":"btc","amount":100_000}, "expiration":7200});
+    respond_once(
+        &server,
+        route("POST", payments_path()).and(body_json(expected)),
+        accepted(),
+    )
+    .await;
+    respond_once(
+        &server,
+        route("GET", payment_path()),
+        ok(json!({
+            "id": RESOURCE, "type":"bolt11hold","status":"receiving","direction":"receive",
+            "data":{"payment_request":EXAMPLE_INVOICE,"payment_hash":hash}
+        })),
+    )
+    .await;
+    let result = cli(dir.path(), &server)
+        .args([
+            "payments",
+            "receive",
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--wallet",
+            WALLET,
+            "--id",
+            RESOURCE,
+            "--currency",
+            "btc",
+            "--kind",
+            "bolt11hold",
+            "--payment-hash",
+            &hash,
+            "--amount",
+            "100",
+            "--unit",
+            "sats",
+            "--expiration",
+            "7200",
+            "--wait",
+            "ready",
+        ])
+        .assert()
+        .success();
+    assert!(stdout(&result).contains(EXAMPLE_INVOICE));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn update_hold_limit_sets_and_resets_only_the_wallet_override() {
+    let (server, dir) = fixture().await;
+    let path = format!("/organizations/{ORG}/wallets/{WALLET}/policies");
+    for limit in [json!(80), json!(50_000), json!(u32::MAX), json!(null)] {
+        let body = json!({"max_active_hold_invoices":limit});
+        respond_once(
+            &server,
+            route("PATCH", path.clone()).and(body_json(body.clone())),
+            accepted(),
+        )
+        .await;
+        cli(dir.path(), &server)
+            .args([
+                "wallets", "policies", "update", WALLET, "--org", ORG, "--data", "-",
+            ])
+            .write_stdin(body.to_string())
+            .assert()
+            .success();
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn hold_actions_preview_without_sending_or_printing_payloads() {
+    let (server, dir) = fixture().await;
+    let args = [
+        "payments", "settle", RESOURCE, "--org", ORG, "--env", ENV, "--data", "-",
+    ];
+    let encrypted = "aa.bb.cc.private.dd";
+    let result = cli(dir.path(), &server)
+        .env_remove("VOLTAGE_EXECUTE")
+        .args(args)
+        .write_stdin(json!({"operation_id":RESOURCE,"payload":encrypted}).to_string())
+        .assert()
+        .code(6);
+    assert_eq!(
+        json_stdout(&result)["data"]["body"]["operation_id"],
+        RESOURCE
+    );
+    assert!(!stdout(&result).contains(encrypted));
+    let result = cli(dir.path(), &server)
+        .args(args)
+        .write_stdin(json!({"operation_id":RESOURCE,"preimage":"sensitive"}).to_string())
+        .assert()
+        .code(2);
+    assert!(!stdout(&result).contains("sensitive"));
+    assert!(!stderr(&result).contains("sensitive"));
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

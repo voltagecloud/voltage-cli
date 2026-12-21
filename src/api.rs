@@ -1316,11 +1316,11 @@ fn check_invoice_flags(invocation: &ApiInvocation, request: &Request) -> Result<
     if receive_alias
         && !matches!(
             request.receive_kind(),
-            Some(ReceiveKind::Bolt11 | ReceiveKind::Stablecoin)
+            Some(ReceiveKind::Bolt11 | ReceiveKind::Bolt11Hold | ReceiveKind::Stablecoin)
         )
     {
         return Err(Error::usage(
-            "--qr and --copy require a BOLT11 or stablecoin receive (--kind bolt11 or stablecoin)",
+            "--qr and --copy require a BOLT11 or stablecoin receive (--kind bolt11, bolt11hold or stablecoin)",
         ));
     }
     Ok(())
@@ -2700,7 +2700,7 @@ mod tests {
         let request = Request::build(&onchain, &scope(), None).unwrap();
         assert_eq!(
             check_invoice_flags(&onchain, &request).unwrap_err().message,
-            "--qr and --copy require a BOLT11 or stablecoin receive (--kind bolt11 or stablecoin)"
+            "--qr and --copy require a BOLT11 or stablecoin receive (--kind bolt11, bolt11hold or stablecoin)"
         );
         let create = invocation(&["payments", "create", "--data", "-", "--qr"]);
         let error = check_invoice_flags(&create, &list_request(&["payments", "list"])).unwrap_err();

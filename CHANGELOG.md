@@ -4,9 +4,15 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 ## Unreleased
 
-- Refresh the public API contract, expose `wallets summary`, and follow wallet cursor pages for pickers and `--all-orgs --all`. Wallet listings gain cursor/filter flags; wallet policy updates no longer accept the admin-only OFAC field.
+- Follow wallet cursor pages for wallet pickers and `wallets list --all-orgs --all`.
 
 - Receive USDC/USDT with an explicit USD-to-deployment quote, display token amounts using deployment decimals, and show the address with `--qr` or `--copy`. Stablecoin receives require organization enablement; QR/copy requires a valid deployment in the response.
+
+- Set a wallet's hold limit above 100 with `wallets policies update`. Any positive 32-bit unsigned integer is valid. Send null to restore the 1,000-invoice default.
+
+- Check hold expiry (1–7200 seconds) and wallet capacity before submitting. Use `payments hold-settings get` and `set` to manage wallet and credit line preferences on supported deployments.
+
+- Create fixed hold invoices with `payments receive --kind bolt11hold --payment-hash HASH`, then use `payments settle` with an encrypted body or `payments cancel` on supported deployments. Added `wallets summary` from the same API snapshot.
 
 - `voltage context --format env` prints the effective organization, environment, and wallet as `VOLTAGE_*` dotenv lines, the names the `voltage-api` agent skill's helper reads, so a profile's scope can be handed to it. It leaves out unset values, never prints a credential, and fails with exit code 2 when more than one environment is selected.
 - A command that ignores a set `VOLTAGE_*` variable, because `--profile` or a flag such as `--wallet` takes precedence, says so on stderr with one `warning:` line per variable, even with `--quiet`. Before, only `voltage context` reported it, so the CLI and a tool that lets the variable win could act on different wallets in one shell. Stdout is unchanged. `auth import-key` and `profiles create`, which save what their flags name, do not warn about the flags they were given.

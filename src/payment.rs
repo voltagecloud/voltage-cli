@@ -162,6 +162,8 @@ impl Amount {
 #[serde(rename_all = "lowercase")]
 pub enum ReceiveKind {
     Bolt11,
+    #[value(name = "bolt11hold")]
+    Bolt11Hold,
     Onchain,
     Bip21,
     Stablecoin,
