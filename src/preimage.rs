@@ -6,12 +6,13 @@
 
 use crate::{
     Error, Result,
-    config::{check_owner, new_private, read_private},
+    config::{check_owner, read_private},
+    durable::{self, create_new, parent_of},
     output::{Envelope, Outcome},
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{io::Write, path::Path};
+use std::path::Path;
 use zeroize::Zeroizing;
 
 const PREIMAGE_BYTES: usize = 32;
@@ -78,26 +79,15 @@ impl Preimage {
     }
 
     /// Persist a new file before use: exclusive creation with owner-only permissions, never
-    /// replacing an existing path, flushed to disk before the hash is shown.
+    /// replacing an existing path. The content and the directory entry are flushed to disk
+    /// before the hash may be shown, and a flush failure is an error that leaves no file.
     pub fn write_new(&self, path: &Path) -> Result<()> {
         check_directory(path)?;
-        let mut file = new_private(path).map_err(|error| refusal(path, error))?;
-        let mut line = self.hex();
+        // One allocation, so growing the line never leaves an unzeroed copy of the secret.
+        let mut line = Zeroizing::new(String::with_capacity(PREIMAGE_BYTES * 2 + 1));
+        line.push_str(&self.hex());
         line.push('\n');
-        let written = file
-            .write_all(line.as_bytes())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(error) = written {
-            // The file holds no usable secret until fully written; never leave a partial one.
-            let _ = std::fs::remove_file(path);
-            return Err(Error::usage(format!(
-                "Cannot write {}: {error}",
-                path.display()
-            )));
-        }
-        sync_directory(path);
-        Ok(())
+        create_new(path, line.as_bytes()).map_err(|error| refusal(path, error))
     }
 }
 
@@ -113,23 +103,17 @@ fn refusal(path: &Path, error: Error) -> Error {
     }
 }
 
-fn parent(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
-}
-
 /// The containing directory must belong to the current user and be closed to everyone else's
 /// writes, so nobody can swap the file or its name.
 fn check_directory(path: &Path) -> Result<()> {
+    durable::require_private_files("A hold preimage file")?;
     if path.file_name().is_none() {
         return Err(Error::usage(format!(
             "{} does not name a file",
             path.display()
         )));
     }
-    let dir = parent(path);
+    let dir = parent_of(path);
     let meta = std::fs::metadata(dir).map_err(|error| {
         Error::usage(format!("Cannot use directory {}: {error}", dir.display()))
     })?;
@@ -154,15 +138,6 @@ fn check_directory(path: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn sync_directory(path: &Path) {
-    #[cfg(unix)]
-    if let Ok(dir) = std::fs::File::open(parent(path)) {
-        let _ = dir.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 /// What `generate-preimage` reports: the hash, never the bytes.
@@ -217,18 +192,17 @@ impl Preimage {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::config::new_private;
     use std::fs;
+    use std::io::Write;
 
     fn private_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
 
@@ -260,7 +234,6 @@ mod tests {
         assert_eq!(Preimage::read(&path).unwrap().payment_hash(), KNOWN_HASH);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_new_file_is_owner_only_and_never_overwritten() {
         use std::os::unix::fs::PermissionsExt;
@@ -277,7 +250,6 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_symlink_is_never_followed_or_written_through() {
         let dir = private_dir();
@@ -290,7 +262,6 @@ mod tests {
         assert!(Preimage::read(&link).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn unsafe_permissions_and_directories_are_rejected() {
         use std::os::unix::fs::PermissionsExt;
@@ -369,5 +340,62 @@ mod tests {
             file.write_all(content.as_bytes()).unwrap();
             assert_eq!(Preimage::read(&path).unwrap().payment_hash(), KNOWN_HASH);
         }
+    }
+
+    #[test]
+    fn a_flush_failure_is_an_error_that_leaves_no_file_and_a_retry_works() {
+        use crate::durable::faults::{self, Kind};
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        let preimage = Preimage::generate().unwrap();
+        for kind in [Kind::File, Kind::Directory] {
+            faults::set(Some(kind));
+            let error = preimage.write_new(&path).unwrap_err().to_string();
+            assert!(error.contains("Cannot flush"), "{error}");
+            assert!(
+                fs::read_dir(dir.path()).unwrap().next().is_none(),
+                "{kind:?}"
+            );
+        }
+        faults::set(None);
+        preimage.write_new(&path).unwrap();
+        assert_eq!(
+            Preimage::read(&path).unwrap().payment_hash(),
+            preimage.payment_hash()
+        );
+    }
+
+    #[test]
+    fn a_file_survives_a_restart_whole_and_without_temporary_names() {
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        let preimage = Preimage::generate().unwrap();
+        preimage.write_new(&path).unwrap();
+        // A new process sees only what is on disk.
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(names.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{}\n", preimage.hex().as_str())
+        );
+    }
+}
+
+/// Where private files cannot be guaranteed, a preimage file is neither written nor read.
+#[cfg(all(test, not(unix)))]
+mod unsupported_platform {
+    use super::*;
+
+    #[test]
+    fn a_preimage_is_refused_in_both_directions_without_touching_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preimage");
+        let error = Preimage::generate().unwrap().write_new(&path).unwrap_err();
+        assert!(error.to_string().contains("not available on this platform"));
+        assert!(!path.exists());
+        std::fs::write(&path, format!("{}\n", "01".repeat(32))).unwrap();
+        let error = Preimage::read(&path).unwrap_err();
+        assert!(error.to_string().contains("not available on this platform"));
+        assert!(check_new(&dir.path().join("other")).is_err());
     }
 }

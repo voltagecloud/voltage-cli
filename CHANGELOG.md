@@ -4,7 +4,7 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 ## Unreleased
 
-- `payments generate-preimage --output-file PATH --execute` creates a private, never-overwritten file with 32 random bytes for a hold invoice, offline, and prints only its SHA-256 hash. `payments receive --kind bolt11hold --preimage-file PATH` sends that hash, never the preimage. A preview writes nothing.
+- `payments generate-preimage --output-file PATH --execute` creates a private, never-overwritten file with 32 random bytes for a hold invoice, offline, and prints only its SHA-256 hash. `payments receive --kind bolt11hold --preimage-file PATH` sends that hash, never the preimage. A preview writes nothing. Hold preimage files are refused on native Windows, where owner-only files cannot be guaranteed; use WSL. The preimage file and the payment hash record are flushed to disk, with their directories, before a hash is shown or a request is sent.
 - `payments cancel` sends no request body, and `payments settle --data` takes `{"id","payload"}` instead of `operation_id`, following the backend's pending settle and cancel contract. Check the target deployment first.
 
 - Set a wallet's hold limit above 100 with `wallets policies update`. Any positive 32-bit unsigned integer is valid. Send null to restore the 1,000-invoice default.
