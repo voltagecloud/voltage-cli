@@ -10,20 +10,22 @@ use crate::{
     auth::{self, ApiCredential, Resolver},
     backoff::{Backoff, POLL_CEILING},
     balance,
-    cli::{ApiInvocation, GlobalFlags, Origin, Requested},
+    cli::{ApiInvocation, BodySource, GlobalFlags, Origin, Requested, SettleFlags},
     config::{
         API_URL, EXECUTE_VARIABLE, Scope, Settings, Source, new_private, private_dir, read_private,
         read_secret, shell_word,
     },
     dry_run,
     error::{CredentialSources, ErrorDetail, ErrorKind, ResponseLimit},
-    input::{PaginationMode, Request},
+    input::{PaginationMode, Request, check_settlement},
     output::{Envelope, LiveScreen, NextStep, Outcome, Output},
     payment::{Currency, PaymentDirection, PaymentView, ReceiveKind, WaitProgress, WaitTarget},
+    preimage::Preimage,
     price::{PRICE_URL, PriceService, UsdPerBtc},
     qr,
     registry::{AuthScheme, Method, Operation, OperationId, operation},
     secret::Secret,
+    settlement::{self, Binding},
     style::{Depth, Line, Role},
     terminal::{self, Terminal},
     timeline::Timeline,
@@ -641,7 +643,7 @@ pub async fn execute(
     if request.pagination_mode() == PaginationMode::Offset && operation.has_parameter("cursor") {
         api.terminal.important(OFFSET_PAGINATION_DEPRECATED);
     }
-    let call = Call {
+    let mut call = Call {
         api,
         global,
         resolver,
@@ -650,6 +652,14 @@ pub async fn execute(
         deadline: Instant::now() + global.timeout,
         request,
         out,
+    };
+    // A settlement's body exists only after the hold and its acceptance are verified.
+    let run = match &invocation.body {
+        Some(BodySource::Settle(flags)) => {
+            call.seal_settlement(flags).await?;
+            Run::plan(invocation, &call.request, scope)
+        }
+        _ => run,
     };
     match run {
         Run::EventStream => call.api.stream(&call.request, call.out).await,
@@ -898,6 +908,65 @@ struct Call<'a> {
 }
 
 impl Call<'_> {
+    /// Read the hold and the delivery that proves it was accepted, check both against the
+    /// preimage file, then replace the preview body with the sealed settlement. Nothing is sent
+    /// to the settle route here; a retry reuses the retained request.
+    async fn seal_settlement(&mut self, flags: &SettleFlags) -> Result<()> {
+        let scope = self.scope;
+        let payment_id = self
+            .request
+            .resource_id
+            .ok_or_else(|| Error::usage("payments settle needs a payment ID"))?;
+        let webhook = scope
+            .webhook
+            .ok_or_else(|| Error::usage("--webhook is required to prove acceptance"))?;
+        let binding = Binding {
+            organization_id: scope.require_org()?,
+            environment_id: scope.single_env()?,
+            payment_id,
+            wallet_id: scope.wallet,
+        };
+        let preimage = Preimage::read(&flags.preimage_file)?;
+        let dir = &self.resolver.settings.dir;
+        let fill = |id: OperationId| {
+            [
+                ("organization_id", binding.organization_id),
+                ("environment_id", binding.environment_id),
+                ("payment_id", payment_id),
+                ("webhook_id", webhook),
+                ("delivery_id", flags.accepted_delivery),
+            ]
+            .iter()
+            .fold(operation(id).path.clone(), |path, (name, value)| {
+                path.replace(&format!("{{{name}}}"), &value.to_string())
+            })
+        };
+        let payment = self.api.read(&fill(OperationId::GetPayment)).await?.body;
+        let terms = settlement::terms(
+            &payment,
+            &binding,
+            &preimage.payment_hash(),
+            auth::now(),
+            settlement::retained(dir, payment_id),
+        )?;
+        let delivery = self
+            .api
+            .read(&fill(OperationId::GetWebhookDelivery))
+            .await?
+            .body;
+        settlement::check_acceptance(
+            &delivery,
+            (flags.accepted_delivery, webhook),
+            &binding,
+            &terms,
+        )?;
+        let body = settlement::body(dir, &binding, &terms, &preimage)?;
+        check_settlement(&body)?;
+        self.request.body_id = body["id"].as_str().and_then(|id| id.parse().ok());
+        self.request.body = Some(body);
+        Ok(())
+    }
+
     async fn read(mut self, read: Read) -> Result<()> {
         let operation = self.invocation.operation;
         if matches!(read.then, ReadThen::Watch { .. }) {
