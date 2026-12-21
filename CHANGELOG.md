@@ -5,7 +5,8 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 ## Unreleased
 
 - `payments generate-preimage --output-file PATH --execute` creates a private, never-overwritten file with 32 random bytes for a hold invoice, offline, and prints only its SHA-256 hash. `payments receive --kind bolt11hold --preimage-file PATH` sends that hash, never the preimage. A preview writes nothing.
-- `payments cancel` sends no request body. `payments settle PAYMENT_ID --preimage-file PATH --webhook WEBHOOK_ID --accepted-delivery DELIVERY_ID` replaces `--data`: it checks the hold, the preimage hash, the issued key, the signed expiry and the delivery that proves acceptance, encrypts the preimage (compact JWE, RSA-OAEP-256 with A256GCM), keeps the exact request, and sends only `{id, payload}`. Run it again after an uncertain result to resend the identical request. This follows the backend's pending settle and cancel contract, so check the target deployment first.
+- `payments get PAYMENT_ID --wait accepted` stops on acceptance or a terminal status. `--wait completed` continues past acceptance.
+- `payments cancel` sends no request body. `payments settle PAYMENT_ID --preimage-file PATH` replaces `--data`: it checks the hold, the preimage hash, the issued key, the signed expiry and the authenticated payment status (`accepted`), encrypts the preimage (compact JWE, RSA-OAEP-256 with A256GCM), keeps the exact request, and sends only `{id, payload}`. Run it again after an uncertain result to resend the identical request. This follows the backend's pending settle and cancel contract, so check the target deployment first.
 
 - Set a wallet's hold limit above 100 with `wallets policies update`. Any positive 32-bit unsigned integer is valid. Send null to restore the 1,000-invoice default.
 

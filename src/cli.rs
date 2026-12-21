@@ -505,7 +505,7 @@ struct OriginFlags {
 
 #[derive(Debug, Args)]
 struct WaitFlags {
-    /// Wait for invoice readiness or payment completion
+    /// Wait for readiness, acceptance (uncredited), or completion. Terminal states stop any wait
     #[arg(long, value_enum, help_heading = "Waiting and presentation")]
     wait: Option<WaitTarget>,
 }
@@ -720,10 +720,6 @@ pub struct SettleFlags {
     /// Private preimage file from `payments generate-preimage`. Its hash must match the payment's
     #[arg(long, value_name = "PATH", required = true)]
     pub preimage_file: PathBuf,
-    /// Delivery of the `receive` `detected` event for this hold, read from --webhook. It is the
-    /// proof that the hold was accepted; a ready invoice or HTTP 202 is not
-    #[arg(long, value_name = "DELIVERY_ID", required = true)]
-    pub accepted_delivery: Uuid,
 }
 
 /// Body-building flags for the operations that offer them.
@@ -1366,7 +1362,7 @@ fn friendly_requirements(id: OperationId, command_name: &str) -> Option<&'static
             "Select one environment with --env or --profile, then pass --name, --credit-line, --network, and --limit.",
         ),
         (OperationId::SettlePayment, _) => Some(
-            "Pass --preimage-file, --webhook and --accepted-delivery: the webhook delivery of this hold's receive `detected` event, which proves acceptance. A real run reads the payment and that delivery, checks the hash, issued key and signed expiry, encrypts the preimage to the issued key, keeps the exact request in the private configuration directory, and sends it once. Run it again after an uncertain result to resend the identical request. There is no --data: the CLI builds the body.",
+            "Pass --preimage-file. A real run reads the payment, requires an accepted hold receive, checks the hash, issued key and signed expiry, encrypts the preimage to the issued key, keeps the exact request in the private configuration directory, and sends it once. Run it again after an uncertain result to resend the identical request. There is no --data: the CLI builds the body.",
         ),
         (OperationId::TestWebhook, _) => Some(
             "Without --data, sends a test event: a new delivery_id and a payload of type test with event created.",
@@ -1396,7 +1392,7 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
         (OperationId::SetHoldInvoicePreference, _) => "  # Send a preference file containing {\"enabled\":false} to opt out
   voltage payments hold-settings set WALLET_ID --scope wallet --profile staging --data @preference.json --execute",
         (OperationId::SettlePayment, _) => "  # Settle an accepted hold: the CLI verifies it, encrypts the preimage, and sends it
-  voltage payments settle PAYMENT_ID --profile staging --preimage-file hold-1.preimage --webhook WEBHOOK_ID --accepted-delivery DELIVERY_ID --execute",
+  voltage payments settle PAYMENT_ID --profile staging --preimage-file hold-1.preimage --execute",
         (OperationId::CancelPayment, _) => "  # Cancel an open or accepted hold; no request body
   voltage payments cancel PAYMENT_ID --profile staging --execute",
         (OperationId::CreatePayment, _) => {
@@ -1410,7 +1406,9 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
   voltage wallets get --profile prod"
         }
         (OperationId::GetPayment, _) => {
-            "  # Wait up to two minutes for a payment to settle
+            "  # Check the returned status. Only an accepted hold can be settled
+  voltage payments get PAYMENT_ID --profile staging --wait accepted
+  # Wait up to two minutes for a payment to settle
   voltage payments get PAYMENT_ID --profile prod --wait completed --timeout 120"
         }
         (OperationId::CheckPayment, _) => {

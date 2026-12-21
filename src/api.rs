@@ -38,6 +38,7 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     io::Write,
+    path::Path,
     sync::{
         Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -669,10 +670,7 @@ pub async fn execute(
             }
             call.read(read).await
         }
-        Run::Mutation(mutation) => {
-            call.mutate(mutation, resolver.settings, resolver.submission)
-                .await
-        }
+        Run::Mutation(mutation) => call.mutate(mutation, resolver.submission).await,
     }
 }
 
@@ -908,8 +906,7 @@ struct Call<'a> {
 }
 
 impl Call<'_> {
-    /// Read the hold and the delivery that proves it was accepted, check both against the
-    /// preimage file, then replace the preview body with the sealed settlement. Nothing is sent
+    /// Verify acceptance with the scoped payment read and seal the request. Nothing is sent
     /// to the settle route here; a retry reuses the retained request.
     async fn seal_settlement(&mut self, flags: &SettleFlags) -> Result<()> {
         let scope = self.scope;
@@ -917,9 +914,6 @@ impl Call<'_> {
             .request
             .resource_id
             .ok_or_else(|| Error::usage("payments settle needs a payment ID"))?;
-        let webhook = scope
-            .webhook
-            .ok_or_else(|| Error::usage("--webhook is required to prove acceptance"))?;
         let binding = Binding {
             organization_id: scope.require_org()?,
             environment_id: scope.single_env()?,
@@ -928,39 +922,21 @@ impl Call<'_> {
         };
         let preimage = Preimage::read(&flags.preimage_file)?;
         let dir = &self.resolver.settings.dir;
-        let fill = |id: OperationId| {
-            [
-                ("organization_id", binding.organization_id),
-                ("environment_id", binding.environment_id),
-                ("payment_id", payment_id),
-                ("webhook_id", webhook),
-                ("delivery_id", flags.accepted_delivery),
-            ]
-            .iter()
-            .fold(operation(id).path.clone(), |path, (name, value)| {
-                path.replace(&format!("{{{name}}}"), &value.to_string())
-            })
-        };
-        let payment = self.api.read(&fill(OperationId::GetPayment)).await?.body;
-        let terms = settlement::terms(
-            &payment,
-            &binding,
-            &preimage.payment_hash(),
-            auth::now(),
-            settlement::retained(dir, payment_id),
-        )?;
-        let delivery = self
-            .api
-            .read(&fill(OperationId::GetWebhookDelivery))
-            .await?
-            .body;
-        settlement::check_acceptance(
-            &delivery,
-            (flags.accepted_delivery, webhook),
-            &binding,
-            &terms,
-        )?;
-        let body = settlement::body(dir, &binding, &terms, &preimage)?;
+        let path = operation(OperationId::GetPayment)
+            .path
+            .replace("{organization_id}", &binding.organization_id.to_string())
+            .replace("{environment_id}", &binding.environment_id.to_string())
+            .replace("{payment_id}", &payment_id.to_string());
+        let payment = self.api.read(&path).await?.body;
+        let terms = settlement::terms(&payment, &binding, &preimage.payment_hash())?;
+        // Keep the interrupt handler responsive while sealing and syncing the file.
+        // Only the awaiting command can submit the prepared request.
+        let dir = dir.clone();
+        let body = tokio::task::spawn_blocking(move || {
+            settlement::body(&dir, &binding, &terms, &preimage, auth::now())
+        })
+        .await
+        .map_err(|_| Error::usage("Settlement preparation was interrupted"))??;
         check_settlement(&body)?;
         self.request.body_id = body["id"].as_str().and_then(|id| id.parse().ok());
         self.request.body = Some(body);
@@ -1156,14 +1132,29 @@ impl Call<'_> {
         self.out.preface(&headline.lines(glyphs, depth))
     }
 
+    /// Reserve hold hashes and persist recovery data before recording submission.
+    async fn prepare_recovery(&self, id: Option<Uuid>) -> Result<()> {
+        let (Some(id), Some(body)) = (id, &self.request.body) else {
+            return Ok(());
+        };
+        let settings = self.resolver.settings;
+        let operation = self.invocation.operation;
+        let terminal = self.api.terminal;
+        if operation.id != OperationId::SettlePayment {
+            reserve_hold_hash(settings, body, id)?;
+            return journal(&settings.dir, operation, self.scope, body, id, terminal);
+        }
+        // A sealed settlement only carries id and payload. Keep its journal sync
+        // interruptible without moving submission into the blocking task.
+        let (dir, scope, body) = (settings.dir.clone(), self.scope.clone(), body.clone());
+        tokio::task::spawn_blocking(move || journal(&dir, operation, &scope, &body, id, terminal))
+            .await
+            .map_err(|_| Error::usage("Settlement journal was interrupted"))?
+    }
+
     /// Verify and journal, then send the mutation exactly once. A transport
     /// failure is reported as an uncertain submission unless reconciliation proves acceptance.
-    async fn mutate(
-        mut self,
-        mutation: Mutation,
-        settings: &Settings,
-        submission: &SubmissionState,
-    ) -> Result<()> {
+    async fn mutate(mut self, mutation: Mutation, submission: &SubmissionState) -> Result<()> {
         let operation = self.invocation.operation;
         let scope = self.scope;
         if mutation.verify_wallet_environment {
@@ -1174,10 +1165,7 @@ impl Call<'_> {
         if operation.id == OperationId::CreatePayment && self.request.is_consequential(operation) {
             self.api.terminal.important(PAYMENT_FEE_LIMIT_NOTE);
         }
-        if let (Some(id), Some(body)) = (mutation.journal_id, &self.request.body) {
-            reserve_hold_hash(settings, body, id)?;
-            journal(settings, operation, scope, body, id, self.api.terminal)?;
-        }
+        self.prepare_recovery(mutation.journal_id).await?;
         submission.record(operation.id, self.request.resource_id, scope);
         let sent = self
             .api
@@ -1399,7 +1387,7 @@ fn reserve_hold_hash(settings: &Settings, body: &Value, id: Uuid) -> Result<()> 
 
 /// Record an ID-bearing mutation before submission so an ambiguous outcome can be reconciled.
 fn journal(
-    settings: &Settings,
+    root: &Path,
     operation: &Operation,
     scope: &Scope,
     body: &Value,
@@ -1407,8 +1395,8 @@ fn journal(
     terminal: Terminal,
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
-    private_dir(&settings.dir)?;
-    let dir = settings.dir.join(JOURNAL_DIR);
+    private_dir(root)?;
+    let dir = root.join(JOURNAL_DIR);
     private_dir(&dir)?;
     let record = JournalRecord {
         resource_id: id,
@@ -1616,7 +1604,7 @@ impl Call<'_> {
         let mut backoff = Backoff::new(
             match until {
                 WaitTarget::Ready => READY_POLL_START,
-                WaitTarget::Completed => COMPLETION_POLL_START,
+                WaitTarget::Accepted | WaitTarget::Completed => COMPLETION_POLL_START,
             },
             POLL_CEILING,
         );
@@ -1630,7 +1618,7 @@ impl Call<'_> {
             // Waiting on to settlement needs the invoice now; a wait that ends at `ready` shows
             // it after the result, so the code is what stays on screen.
             if invocation.presents_invoice()
-                && until == WaitTarget::Completed
+                && until != WaitTarget::Ready
                 && !invoice_presented
                 && let Some(invoice) = view.invoice()
             {
@@ -2543,17 +2531,34 @@ mod tests {
         let id = Uuid::nil();
         let body = json!({"id": id, "wallet_id": WALLET});
         let terminal = Terminal::new(false, false);
-        journal(&settings, create_payment, &scope(), &body, id, terminal).unwrap();
-        journal(&settings, create_payment, &scope(), &body, id, terminal).unwrap();
+        journal(&settings.dir, create_payment, &scope(), &body, id, terminal).unwrap();
+        journal(&settings.dir, create_payment, &scope(), &body, id, terminal).unwrap();
         let changed = json!({"id": id, "wallet_id": ORG});
-        let error =
-            journal(&settings, create_payment, &scope(), &changed, id, terminal).unwrap_err();
+        let error = journal(
+            &settings.dir,
+            create_payment,
+            &scope(),
+            &changed,
+            id,
+            terminal,
+        )
+        .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Usage);
         let other_scope = Scope {
             envs: Vec::new(),
             ..scope()
         };
-        assert!(journal(&settings, create_payment, &other_scope, &body, id, terminal).is_err());
+        assert!(
+            journal(
+                &settings.dir,
+                create_payment,
+                &other_scope,
+                &body,
+                id,
+                terminal
+            )
+            .is_err()
+        );
         let record: JournalRecord = serde_json::from_str(
             &std::fs::read_to_string(dir.path().join(JOURNAL_DIR).join(format!("{id}.json")))
                 .unwrap(),

@@ -125,15 +125,8 @@ pub fn parse_deadline(text: &str) -> Option<u64> {
     u64::try_from(((days * 24 + hour) * 60 + minute) * 60 + second).ok()
 }
 
-/// Check a payment read against the local preimage hash, the scope, and the issued key. `now`
-/// is Unix time; `replay` judges the deadline alone, without the safety margin.
-pub fn terms(
-    payment: &Value,
-    binding: &Binding,
-    payment_hash: &str,
-    now: u64,
-    replay: bool,
-) -> Result<Terms> {
+/// Check a payment read against the local preimage hash, the scope, and the issued key.
+pub fn terms(payment: &Value, binding: &Binding, payment_hash: &str) -> Result<Terms> {
     if uuid(payment, "id") != Some(binding.payment_id) {
         return Err(refuse("the payment read does not carry the requested ID"));
     }
@@ -141,7 +134,7 @@ pub fn terms(
         ("organization_id", binding.organization_id),
         ("environment_id", binding.environment_id),
     ] {
-        if payment.get(name).is_some() && uuid(payment, name) != Some(expected) {
+        if uuid(payment, name) != Some(expected) {
             return Err(refuse(&format!(
                 "the payment's {name} is outside the selected scope"
             )));
@@ -158,8 +151,8 @@ pub fn terms(
     {
         return Err(refuse("this is not a hold receive"));
     }
-    if text(payment, "status") != Some("receiving") {
-        return Err(refuse("the hold is no longer open to settlement"));
+    if text(payment, "status") != Some("accepted") {
+        return Err(refuse("the payment status must be accepted"));
     }
     let data = payment.get("data").unwrap_or(&Value::Null);
     if text(data, "payment_hash") != Some(payment_hash) {
@@ -180,12 +173,6 @@ pub fn terms(
     let expires_at = text(data, "expires_at")
         .and_then(parse_deadline)
         .ok_or_else(|| refuse("the payment has no valid signed expiry"))?;
-    let margin = if replay { 0 } else { MARGIN_SECONDS };
-    if now.saturating_add(margin) >= expires_at {
-        return Err(refuse(
-            "the signed expiry is too close or has passed; cancel the hold instead",
-        ));
-    }
     Ok(Terms {
         wallet_id,
         payment_hash: payment_hash.to_owned(),
@@ -193,37 +180,6 @@ pub fn terms(
         public_key: public_key.to_owned(),
         expires_at,
     })
-}
-
-/// A webhook delivery that Voltage recorded as the hold's acceptance: a `receive` event named
-/// `detected` whose data is this very payment. The payment's own status cannot tell an open
-/// hold from an accepted one.
-pub fn check_acceptance(
-    delivery: &Value,
-    ids: (Uuid, Uuid),
-    binding: &Binding,
-    terms: &Terms,
-) -> Result<()> {
-    let (delivery_id, webhook_id) = ids;
-    let payload = delivery.get("payload").unwrap_or(&Value::Null);
-    let detail = payload.get("detail").unwrap_or(&Value::Null);
-    let data = detail.get("data").unwrap_or(&Value::Null);
-    let payment = data.get("data").unwrap_or(&Value::Null);
-    let proven = uuid(delivery, "id") == Some(delivery_id)
-        && uuid(delivery, "webhook_id") == Some(webhook_id)
-        && text(payload, "type") == Some("receive")
-        && text(detail, "event") == Some("detected")
-        && uuid(data, "id") == Some(binding.payment_id)
-        && uuid(data, "wallet_id") == Some(terms.wallet_id)
-        && text(data, "type") == Some("bolt11hold")
-        && text(payment, "payment_hash") == Some(terms.payment_hash.as_str());
-    if proven {
-        Ok(())
-    } else {
-        Err(refuse(
-            "the delivery is not this hold's `detected` receive event, so acceptance is unproven",
-        ))
-    }
 }
 
 /// Encrypt the settlement for `terms` as a compact JWE v1 string.
@@ -274,6 +230,11 @@ pub fn seal(
 /// The exact request kept before the first attempt, so every retry sends the same bytes.
 #[derive(Serialize, Deserialize)]
 struct Retained {
+    organization_id: Uuid,
+    environment_id: Uuid,
+    payment_id: Uuid,
+    wallet_id: Uuid,
+    public_key: String,
     id: Uuid,
     payload: String,
     payment_hash: String,
@@ -281,17 +242,39 @@ struct Retained {
     operation_expires_at: u64,
 }
 
-/// Whether an earlier attempt for this payment left a retained request.
-pub fn retained(dir: &Path, payment_id: Uuid) -> bool {
-    dir.join(RETAINED_DIR)
-        .join(format!("{payment_id}.json"))
-        .exists()
+impl Retained {
+    fn matches(&self, binding: &Binding, terms: &Terms) -> bool {
+        self.organization_id == binding.organization_id
+            && self.environment_id == binding.environment_id
+            && self.payment_id == binding.payment_id
+            && self.wallet_id == terms.wallet_id
+            && self.public_key == terms.public_key
+            && self.payment_hash == terms.payment_hash
+            && self.key_id == terms.key_id
+            && self.operation_expires_at == terms.expires_at
+    }
+}
+
+fn check_deadline(expires_at: u64, now: u64, replay: bool) -> Result<()> {
+    let margin = if replay { 0 } else { MARGIN_SECONDS };
+    if now.saturating_add(margin) >= expires_at {
+        return Err(refuse(
+            "the signed expiry is too close or has passed; cancel the hold instead",
+        ));
+    }
+    Ok(())
 }
 
 /// The `{id, payload}` body for this payment: the retained one when an earlier attempt exists
 /// for the same terms, else a fresh operation, sealed and persisted before it is returned.
 /// Different terms never reuse an old ID, and are refused until the caller reconciles.
-pub fn body(dir: &Path, binding: &Binding, terms: &Terms, preimage: &Preimage) -> Result<Value> {
+pub fn body(
+    dir: &Path,
+    binding: &Binding,
+    terms: &Terms,
+    preimage: &Preimage,
+    now: u64,
+) -> Result<Value> {
     private_dir(dir)?;
     let dir = dir.join(RETAINED_DIR);
     private_dir(&dir)?;
@@ -300,10 +283,7 @@ pub fn body(dir: &Path, binding: &Binding, terms: &Terms, preimage: &Preimage) -
         let kept: Retained = serde_json::from_str(&read_private(&path)?).map_err(|_| {
             Error::usage(format!("{} is not a retained settlement", path.display()))
         })?;
-        if kept.payment_hash != terms.payment_hash
-            || kept.key_id != terms.key_id
-            || kept.operation_expires_at != terms.expires_at
-        {
+        if !kept.matches(binding, terms) {
             return Err(Error::usage(
                 "An earlier settlement attempt for this payment used different terms",
             )
@@ -312,11 +292,18 @@ pub fn body(dir: &Path, binding: &Binding, terms: &Terms, preimage: &Preimage) -
                 path.display()
             )));
         }
+        check_deadline(terms.expires_at, now, true)?;
         return Ok(json!({"id": kept.id, "payload": kept.payload}));
     }
+    check_deadline(terms.expires_at, now, false)?;
     let id = Uuid::new_v4();
     let payload = seal(binding, terms, id, preimage)?;
     let record = Retained {
+        organization_id: binding.organization_id,
+        environment_id: binding.environment_id,
+        payment_id: binding.payment_id,
+        wallet_id: terms.wallet_id,
+        public_key: terms.public_key.clone(),
         id,
         payload: payload.clone(),
         payment_hash: terms.payment_hash.clone(),
@@ -359,14 +346,14 @@ mod tests {
 
     fn payment() -> Value {
         json!({"id": id(4), "organization_id": id(1), "environment_id": id(2), "wallet_id": id(3),
-            "type": "bolt11hold", "direction": "receive", "status": "receiving",
+            "type": "bolt11hold", "direction": "receive", "status": "accepted",
             "data": {"payment_hash": "ab".repeat(32), "expires_at": EXPIRES, "settlement_key": {
                 "key_id": id(5), "key_spec": "rsa_3072_spki", "purpose": "decryption",
                 "envelope_format": "jwe_compact_v1", "envelope_version": 1, "public_key": PUBLIC}}})
     }
 
     fn terms_of(payment: &Value) -> Result<Terms> {
-        terms(payment, &binding(), &"ab".repeat(32), NOW, false)
+        terms(payment, &binding(), &"ab".repeat(32))
     }
 
     #[test]
@@ -400,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn terms_come_only_from_an_open_hold_that_matches_the_preimage_and_scope() {
+    fn terms_come_only_from_an_accepted_hold_that_matches_the_preimage_and_scope() {
         let found = terms_of(&payment()).unwrap();
         assert_eq!(
             (found.wallet_id, found.key_id, found.expires_at),
@@ -410,12 +397,12 @@ mod tests {
             wallet_id: Some(id(3)),
             ..binding()
         };
-        assert!(terms(&payment(), &wallet, &"ab".repeat(32), NOW, false).is_ok());
+        assert!(terms(&payment(), &wallet, &"ab".repeat(32)).is_ok());
         let other = Binding {
             wallet_id: Some(id(9)),
             ..binding()
         };
-        assert!(terms(&payment(), &other, &"ab".repeat(32), NOW, false).is_err());
+        assert!(terms(&payment(), &other, &"ab".repeat(32)).is_err());
         let edits: [(&str, Value); 13] = [
             ("/id", json!(id(9))),
             ("/organization_id", json!(id(9))),
@@ -450,55 +437,12 @@ mod tests {
     #[test]
     fn a_new_settlement_needs_the_margin_but_a_replay_only_the_deadline() {
         let expires = 1_797_873_867;
-        assert!(
-            terms(
-                &payment(),
-                &binding(),
-                &"ab".repeat(32),
-                expires - 61,
-                false
-            )
-            .is_ok()
-        );
+        assert!(check_deadline(expires, expires - 61, false).is_ok());
         for now in [expires - 60, expires - 1, expires, expires + 1] {
-            assert!(terms(&payment(), &binding(), &"ab".repeat(32), now, false).is_err());
+            assert!(check_deadline(expires, now, false).is_err());
         }
-        assert!(terms(&payment(), &binding(), &"ab".repeat(32), expires - 1, true).is_ok());
-        assert!(terms(&payment(), &binding(), &"ab".repeat(32), expires, true).is_err());
-    }
-
-    fn delivery() -> Value {
-        json!({"id": id(7), "webhook_id": id(8), "payload": {"type": "receive", "detail": {
-            "event": "detected", "data": {"id": id(4), "wallet_id": id(3), "type": "bolt11hold",
-            "data": {"payment_hash": "ab".repeat(32)}}}}})
-    }
-
-    #[test]
-    fn only_this_holds_detected_event_proves_acceptance() {
-        let found = terms_of(&payment()).unwrap();
-        let check =
-            |delivery: &Value| check_acceptance(delivery, (id(7), id(8)), &binding(), &found);
-        check(&delivery()).unwrap();
-        let edits = [
-            ("/id", json!(id(9))),
-            ("/webhook_id", json!(id(9))),
-            ("/payload/type", json!("send")),
-            ("/payload/detail/event", json!("generated")),
-            ("/payload/detail/data/id", json!(id(9))),
-            ("/payload/detail/data/wallet_id", json!(id(9))),
-            ("/payload/detail/data/type", json!("bolt11")),
-            (
-                "/payload/detail/data/data/payment_hash",
-                json!("cd".repeat(32)),
-            ),
-            ("/payload", json!(null)),
-        ];
-        for (pointer, value) in edits {
-            let mut bad = delivery();
-            *bad.pointer_mut(pointer).unwrap() = value;
-            assert!(check(&bad).is_err(), "{pointer}");
-        }
-        assert!(check(&json!({})).is_err());
+        assert!(check_deadline(expires, expires - 1, true).is_ok());
+        assert!(check_deadline(expires, expires, true).is_err());
     }
 
     #[test]
@@ -556,9 +500,9 @@ mod tests {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .unwrap();
-        let first = body(dir.path(), &binding(), &found, &preimage).unwrap();
+        let first = body(dir.path(), &binding(), &found, &preimage, NOW).unwrap();
         assert_eq!(
-            body(dir.path(), &binding(), &found, &preimage).unwrap(),
+            body(dir.path(), &binding(), &found, &preimage, NOW).unwrap(),
             first
         );
         let kept = std::fs::read_to_string(
@@ -578,6 +522,7 @@ mod tests {
             &binding(),
             &terms_of(&later).unwrap(),
             &preimage,
+            NOW,
         )
         .unwrap_err();
         assert!(error.to_string().contains("different terms"));
@@ -587,10 +532,22 @@ mod tests {
         };
         let mut moved = payment();
         moved["id"] = json!(id(10));
-        let other_terms = terms(&moved, &other, &"ab".repeat(32), NOW, false).unwrap();
+        let other_terms = terms(&moved, &other, &"ab".repeat(32)).unwrap();
         assert_ne!(
-            body(dir.path(), &other, &other_terms, &preimage).unwrap()["id"],
+            body(dir.path(), &other, &other_terms, &preimage, NOW).unwrap()["id"],
             first["id"]
         );
+        let near = found.expires_at - 1;
+        assert_eq!(
+            body(dir.path(), &binding(), &found, &preimage, near).unwrap(),
+            first
+        );
+        std::fs::remove_file(
+            dir.path()
+                .join(RETAINED_DIR)
+                .join(format!("{}.json", id(4))),
+        )
+        .unwrap();
+        assert!(body(dir.path(), &binding(), &found, &preimage, near).is_err());
     }
 }

@@ -706,19 +706,16 @@ fn body(invocation: &ApiInvocation, scope: &Scope, raw: Option<Value>) -> Result
             return Err(Error::usage("The --data body was not read"));
         }
         (Some(BodySource::Friendly(flags)), _) => friendly_body(flags, invocation.alias, scope)?,
-        (Some(BodySource::Settle(flags)), _) => return settlement_preview(flags, scope).map(Some),
+        (Some(BodySource::Settle(flags)), _) => return settlement_preview(flags).map(Some),
     };
     check_payload(operation, invocation.alias, RawPayload(&body), scope)?;
     Ok(Some(body))
 }
 
 /// What a settlement shows before it is built: the file is checked and nothing is encrypted,
-/// because the payment and the proof of acceptance are read only when the change is sent.
-fn settlement_preview(flags: &SettleFlags, scope: &Scope) -> Result<Value> {
+/// because the payment is read only when the change is sent.
+fn settlement_preview(flags: &SettleFlags) -> Result<Value> {
     Preimage::read(&flags.preimage_file)?;
-    scope.webhook.ok_or_else(|| {
-        Error::usage("--webhook is required to prove acceptance").with_hint(WEBHOOK_HINT)
-    })?;
     Ok(serde_json::json!({"id": Uuid::new_v4(), "payload": "[ENCRYPTED WHEN SENT]"}))
 }
 

@@ -177,6 +177,7 @@ fn status_role(status: PaymentStatus) -> Role {
         PaymentStatus::Completed => Role::Success,
         PaymentStatus::Failed | PaymentStatus::Expired => Role::Failure,
         PaymentStatus::Sending
+        | PaymentStatus::Accepted
         | PaymentStatus::Receiving
         | PaymentStatus::Approved
         | PaymentStatus::Generating => Role::Pending,
