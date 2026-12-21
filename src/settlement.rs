@@ -697,4 +697,51 @@ mod tests {
             first
         );
     }
+
+    /// The creator of the retained request fails to flush its directory while another caller
+    /// has already found the record. Both the retry and that caller need the same ID and
+    /// ciphertext, so the record must survive and nothing may be sealed again.
+    #[cfg(unix)]
+    #[test]
+    fn a_retained_request_found_by_another_caller_survives_the_creators_failed_flush() {
+        use crate::durable::faults;
+        use std::{os::unix::fs::PermissionsExt, sync::mpsc::channel};
+        let (found, preimage) = (terms_of(&payment()).unwrap(), Preimage::generate().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let record = dir
+            .path()
+            .join("settlements")
+            .join(format!("{}.json", id(4)));
+        let (reached, published) = channel();
+        let (resume, resumed) = channel();
+        let (creator, other) = std::thread::scope(|scope| {
+            let creator = scope.spawn(|| {
+                faults::pause_directory_flush(reached, resumed);
+                faults::fail_directory_after_publishing(Some(record.clone()));
+                body(dir.path(), &binding(), &found, &preimage)
+            });
+            // Let the creator's earlier flushes pass; stop it at the one after the link.
+            loop {
+                published.recv().unwrap();
+                if record.exists() {
+                    break;
+                }
+                resume.send(()).unwrap();
+            }
+            // Another caller finds the record, confirms it, and gets the retained request.
+            let other = body(dir.path(), &binding(), &found, &preimage);
+            resume.send(()).unwrap();
+            (creator.join().unwrap(), other.unwrap())
+        });
+        let error = creator.unwrap_err();
+        assert!(error.to_string().contains("Cannot flush"), "{error}");
+        // The retry returns exactly what the other caller took: the same ID and ciphertext.
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!(json!({"id": kept["id"], "payload": kept["payload"]}), other);
+        assert_eq!(
+            body(dir.path(), &binding(), &found, &preimage).unwrap(),
+            other
+        );
+    }
 }
