@@ -79,7 +79,8 @@ fn could_hold_entries(dir: &Path) -> bool {
     {
         use std::os::unix::ffi::OsStrExt;
         std::ffi::CString::new(dir.as_os_str().as_bytes()).is_ok_and(|path| {
-            // SAFETY: `path` is a valid NUL-terminated string for the whole call.
+            // SAFETY: `path` is a valid NUL-terminated string for the whole call, `access`
+            // only reads it, and it asks the kernel a question: it changes nothing.
             unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
         })
     }
@@ -125,6 +126,8 @@ pub fn create_new(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)
             .and_then(|()| file.sync_all())
             .map_err(|error| failed("file", &temp, error))?;
+        #[cfg(all(test, unix))]
+        faults::pause_before_link();
         fs::hard_link(&temp, path)
             .map_err(|error| Error::usage(format!("Cannot create {}: {error}", path.display())))
     })();
@@ -162,6 +165,22 @@ pub(crate) mod faults {
         static FAIL_WHEN_EXISTS: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
         static PAUSE: RefCell<Option<(Sender<()>, Receiver<()>)>> = const { RefCell::new(None) };
+        static PAUSE_LINK: RefCell<Option<(Sender<()>, Receiver<()>)>> = const { RefCell::new(None) };
+    }
+
+    /// Before the next file is linked into place in this thread, tell `reached` and wait for
+    /// `resume`, so a test can publish the same name from another caller first.
+    pub(crate) fn pause_link(reached: Sender<()>, resume: Receiver<()>) {
+        PAUSE_LINK.with(|pause| *pause.borrow_mut() = Some((reached, resume)));
+    }
+
+    pub(super) fn pause_before_link() {
+        PAUSE_LINK.with(|pause| {
+            if let Some((reached, resume)) = pause.borrow_mut().take() {
+                let _ = reached.send(());
+                let _ = resume.recv_timeout(BOUND);
+            }
+        });
     }
 
     /// Fail every flush of `kind` in this thread until cleared with `None`.
@@ -345,6 +364,7 @@ mod tests {
     fn a_write_only_directory_is_not_skipped_and_the_flush_must_succeed() {
         // Mode 0300 can be written and searched but not opened for reading, so its flush
         // fails without the directory being unwritable.
+        // SAFETY: `geteuid` takes no arguments, reads no memory and cannot fail.
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
