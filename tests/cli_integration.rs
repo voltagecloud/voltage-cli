@@ -8014,6 +8014,49 @@ async fn environments_create_reports_an_unusable_answer_with_its_id() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn environments_create_keeps_its_id_when_a_gateway_answers_5xx() {
+    // A gateway can answer 5xx after the auth service committed the create, whatever the
+    // body: the outcome is unknown, the ID is kept, and exactly one POST is sent.
+    for (answer, code) in [
+        (
+            ResponseTemplate::new(502).set_body_json(json!({"error": "bad_gateway"})),
+            "bad_gateway",
+        ),
+        (ResponseTemplate::new(504), "request_rejected"),
+    ] {
+        let auth = MockServer::start().await;
+        let (api, dir) = fixture().await;
+        seeded_login(dir.path(), &auth, false);
+        organization_exchange(&auth, LOGIN_ACCESS, ORG, "org-access", 1).await;
+        respond_once(&auth, route("POST", environments_path()), answer).await;
+        let result = cli(dir.path(), &api)
+            .args(create_environment_args(&[
+                "--name", "staging", "--id", RESOURCE,
+            ]))
+            .assert()
+            .code(4);
+        assert!(result.get_output().stdout.is_empty());
+        let error = json_error(&result)["error"].clone();
+        let status = if code == "bad_gateway" { 502 } else { 504 };
+        assert_eq!(
+            error["message"],
+            format!(
+                "Environment creation failed (HTTP {status}, {code}); environment {RESOURCE} may have been created"
+            )
+        );
+        assert!(
+            error["hint"]
+                .as_str()
+                .unwrap()
+                .contains("voltage environments list")
+        );
+        assert_eq!(error["detail"]["resource_id"], RESOURCE);
+        assert_eq!(error["detail"]["outcome"], "unknown");
+        auth.verify().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn environments_create_description_rejects_a_login_a_real_run_would_reject() {
     let auth = MockServer::start().await;
     let (api, dir) = fixture().await;

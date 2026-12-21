@@ -503,6 +503,14 @@ impl AuthService {
         let code = response
             .error_code()
             .unwrap_or_else(|| "request_rejected".into());
+        // A gateway can answer 5xx after the upstream committed the create, in any body
+        // format, so only a client error is a definitive rejection.
+        if response.status >= 500 {
+            return Err(environment.possibly_created(Error::transport(format!(
+                "Environment creation failed (HTTP {}, {code})",
+                response.status
+            ))));
+        }
         let error = Error::new(
             ErrorKind::for_http_status(response.status),
             format!(
