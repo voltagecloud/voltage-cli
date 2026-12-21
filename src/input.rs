@@ -531,7 +531,17 @@ fn receive(
             return Err(Error::usage("--preimage-file requires --kind bolt11hold"));
         }
         // Only the hash leaves the file: the preimage is never part of any request.
-        Some(path) => Some(Preimage::read(path)?.payment_hash()),
+        Some(path) => {
+            let preimage = Preimage::read(path)?;
+            // A file kept after a failed flush is not yet a safe basis for an invoice: the
+            // hash must be backed by a preimage that survives a crash. Nothing is sent before.
+            crate::durable::resync(path).map_err(|error| {
+                error.and_hint(
+                    "The preimage file is not confirmed on disk and no request was sent. Fix the directory, then run the command again.",
+                )
+            })?;
+            Some(preimage.payment_hash())
+        }
         None => flags.payment_hash.clone(),
     };
     Ok(ReceiveBody {
