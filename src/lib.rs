@@ -34,5 +34,8 @@ mod wallet_shortlist;
 mod watch;
 mod wordmark;
 
+// The hold settlement envelope, added in the next change, is built with this crate.
+use jose_rs as _;
+
 pub(crate) use error::{Error, Result};
 pub use startup::run;

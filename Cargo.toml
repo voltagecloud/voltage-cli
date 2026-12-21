@@ -29,6 +29,8 @@ uuid = { version = "=1.29.0", features = ["v4", "serde"] }
 sha2 = "=0.11.1"
 # The operating system's CSPRNG draws hold preimages; the version already sits in the lock through tempfile.
 getrandom = "=0.4.3"
+# RSA-OAEP-256/A256GCM compact JWE for the hold settlement payload. Pure Rust, no key handling beyond the issued public key.
+jose-rs = { version = "=0.14.0", default-features = false }
 hex = "=0.4.3"
 webbrowser = "=1.2.5"
 futures-util = "=0.3.34"
