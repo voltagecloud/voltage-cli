@@ -299,12 +299,12 @@ impl Retained {
 
 fn check_deadline(expires_at: u64, now: u64, replay: bool) -> Result<()> {
     let margin = if replay { 0 } else { MARGIN_SECONDS };
-    if now.saturating_add(margin) >= expires_at {
-        return Err(refuse(
-            "the signed expiry is too close or has passed; cancel the hold instead",
-        ));
+    if now.saturating_add(margin) < expires_at {
+        return Ok(());
     }
-    Ok(())
+    Err(refuse(
+        "the signed expiry is too close or has passed; cancel the hold instead",
+    ))
 }
 
 /// The API's limit on a settlement payload.

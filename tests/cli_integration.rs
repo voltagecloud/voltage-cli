@@ -8862,9 +8862,7 @@ async fn a_kept_preimage_file_is_not_used_until_its_directory_is_durable() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
-// ---------------------------------------------------------------------------------------
 // Hold settlement and cancellation
-// ---------------------------------------------------------------------------------------
 
 const HOLD_PUBLIC_KEY: &str = include_str!("support/hold-key.pub.b64");
 const HOLD_PRIVATE_KEY: &str = include_str!("support/hold-key.pkcs8.hex");
