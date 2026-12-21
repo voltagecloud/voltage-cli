@@ -9211,6 +9211,80 @@ async fn an_unclear_result_is_retried_by_hand_with_identical_bytes() {
     server.verify().await;
 }
 
+/// A retained settlement for the same terms is reused only if it could be a request this CLI
+/// sealed: anything else is refused before any request, left byte for byte as it was, and the
+/// valid record still replays identically.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_retained_settlement_that_could_not_have_been_sealed_is_never_sent() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let hold = Hold::new();
+    mount_hold(&server, hold.payment()).await;
+    let failing =
+        ResponseTemplate::new(503).set_body_json(json!({"error": {"type": "unavailable"}}));
+    respond(
+        &server,
+        route("POST", settle_path()).and(header("x-api-key", ACCOUNT_KEY)),
+        in_order(vec![failing, accepted()]),
+        2,
+    )
+    .await;
+    settle(dir.path(), &server, &file, true).failure();
+    let record_path = dir.path().join(format!("settlements/{RESOURCE}.json"));
+    let good = std::fs::read_to_string(&record_path).unwrap();
+    let record: Value = serde_json::from_str(&good).unwrap();
+    let payload = record["payload"].as_str().unwrap();
+    let parts: Vec<&str> = payload.split('.').collect();
+    let encode = |bytes: &[u8]| jose_rs::base64url::encode(bytes);
+    let replaced = |index: usize, bytes: &[u8]| {
+        let mut parts = parts.clone();
+        let text = encode(bytes);
+        parts[index] = &text;
+        parts.join(".")
+    };
+    let header_of = |change: &dyn Fn(&mut Value)| {
+        let mut header: Value =
+            serde_json::from_slice(&jose_rs::base64url::decode(parts[0]).unwrap()).unwrap();
+        change(&mut header);
+        replaced(0, &serde_json::to_vec(&header).unwrap())
+    };
+    let malformed = [
+        "a.b.c.d.e".to_owned(),
+        "YQ.YQ.YQ.YQ.YQ".to_owned(),
+        header_of(&|h| h["kid"] = json!(ORG)),
+        header_of(&|h| h["alg"] = json!("RSA-OAEP")),
+        header_of(&|h| h["enc"] = json!("A128GCM")),
+        replaced(1, &[0; 383]),
+        replaced(2, &[0; 16]),
+        replaced(3, b""),
+        replaced(4, &[0; 15]),
+    ];
+    for payload in malformed {
+        let mut bad = record.clone();
+        bad["payload"] = json!(payload);
+        let bad = serde_json::to_string(&bad).unwrap();
+        std::fs::write(&record_path, &bad).unwrap();
+        let refused = settle(dir.path(), &server, &file, true).code(2);
+        assert!(stderr(&refused).contains("not a retained settlement"));
+        assert!(
+            !stderr(&refused).contains(&"01".repeat(32)) && !stderr(&refused).contains(&payload)
+        );
+        assert_eq!(std::fs::read_to_string(&record_path).unwrap(), bad);
+        assert_eq!(posted(&server, "/settle").await.len(), 1, "{payload}");
+    }
+    std::fs::write(&record_path, &good).unwrap();
+    let retried = settle(dir.path(), &server, &file, true).success();
+    let both = posted(&server, "/settle").await;
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].body, both[1].body);
+    assert_eq!(std::fs::read_to_string(&record_path).unwrap(), good);
+    assert_no_preimage(&[&retried], dir.path(), &both);
+    server.verify().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn settle_refuses_every_unproven_or_mismatched_hold_before_sending() {
