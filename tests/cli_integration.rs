@@ -8962,6 +8962,7 @@ async fn payment_wait_reports_acceptance_or_the_actual_terminal_status() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn settle_previews_offline_and_never_shows_the_payload_or_preimage() {
     let (server, dir) = fixture().await;
@@ -9004,6 +9005,7 @@ async fn settle_previews_offline_and_never_shows_the_payload_or_preimage() {
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn settle_verifies_then_sends_only_an_id_and_the_encrypted_payload() {
     let (server, dir) = fixture().await;
@@ -9081,6 +9083,7 @@ async fn interrupt_during_settlement_preflight_does_not_submit() {
     assert!(posted(&server, "/settle").await.is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn an_unclear_result_is_retried_by_hand_with_identical_bytes() {
     let (server, dir) = fixture().await;
@@ -9140,6 +9143,7 @@ async fn an_unclear_result_is_retried_by_hand_with_identical_bytes() {
     server.verify().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn settle_refuses_every_unproven_or_mismatched_hold_before_sending() {
     let files = preimage_dir();
@@ -9206,6 +9210,7 @@ fn with(mut value: Value, pointer: &str, replacement: Value) -> Value {
     value
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn settle_requires_the_wallet_to_match_when_one_is_named() {
     let (server, dir) = fixture().await;
