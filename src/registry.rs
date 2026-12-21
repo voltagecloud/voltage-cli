@@ -650,11 +650,9 @@ mod tests {
         let parameter = |name: &str| payments.parameters.iter().find(|p| p.name == name).unwrap();
         assert_eq!(parameter("sort_order").values, ["ASC", "DESC"]);
         assert_eq!(parameter("direction").values, ["send", "receive"]);
-        assert!(
-            parameter("statuses")
-                .values
-                .contains(&"completed".to_string())
-        );
+        for status in ["completed", "accepted"] {
+            assert!(parameter("statuses").values.contains(&status.to_string()));
+        }
         assert!(parameter("limit").values.is_empty());
         assert!(parameter("metadata").values.is_empty());
     }

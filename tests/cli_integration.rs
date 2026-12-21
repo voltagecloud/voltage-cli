@@ -4408,6 +4408,49 @@ async fn cursor_pagination_is_the_default_and_carries_filters_across_pages() {
     server.verify().await;
 }
 
+/// `accepted` is a contract status (merged backend #2489), so `--statuses` takes it, once or
+/// repeated, and the help names it.
+#[tokio::test]
+async fn payments_list_filters_on_the_accepted_status() {
+    let (server, dir) = fixture().await;
+    server
+        .register(route("GET", payments_path()).respond_with(ok(
+            json!({"items": [], "offset": 0, "limit": 10, "total": 0}),
+        )))
+        .await;
+    for statuses in [&["accepted"][..], &["accepted", "completed"][..]] {
+        let mut command = cli(dir.path(), &server);
+        command.args(["payments", "list", "--org", ORG, "--env", ENV]);
+        for status in statuses {
+            command.args(["--statuses", status]);
+        }
+        command.assert().success();
+        let received = server.received_requests().await.unwrap();
+        let query: Vec<_> = received
+            .last()
+            .unwrap()
+            .url
+            .query_pairs()
+            .filter(|(name, _)| name == "statuses[]")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+        assert_eq!(query, *statuses);
+    }
+    for command in [["payments", "list"], ["payments", "summary"]] {
+        let help = cli(dir.path(), &server)
+            .args(command)
+            .arg("--help")
+            .assert()
+            .success();
+        assert!(stdout(&help).contains("accepted"), "{command:?}");
+    }
+    let bad = cli(dir.path(), &server)
+        .args(["payments", "list", "--statuses", "bogus"])
+        .assert()
+        .code(2);
+    assert!(stderr(&bad).contains("accepted"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn payment_check_filter_is_optional_and_survives_cursor_pages() {
     for value in [None, Some("true"), Some("false")] {
@@ -9053,6 +9096,18 @@ async fn settle_verifies_then_sends_only_an_id_and_the_encrypted_payload() {
         std::fs::read_to_string(dir.path().join(format!("settlements/{RESOURCE}.json"))).unwrap();
     assert!(kept.contains(body["payload"].as_str().unwrap()));
     assert_no_preimage(&[&sent], dir.path(), &requests);
+    // Acceptance is proven by reading the payment alone: no webhook is read or required.
+    let all = server.received_requests().await.unwrap();
+    assert!(
+        all.iter()
+            .all(|request| !request.url.path().contains("webhook"))
+    );
+    assert_eq!(
+        all.iter()
+            .filter(|request| request.method.as_str() == "GET")
+            .count(),
+        1
+    );
     server.verify().await;
 }
 
@@ -9212,6 +9267,25 @@ async fn settle_refuses_every_unproven_or_mismatched_hold_before_sending() {
 fn with(mut value: Value, pointer: &str, replacement: Value) -> Value {
     *value.pointer_mut(pointer).unwrap() = replacement;
     value
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settle_requires_the_wallet_to_match_when_one_is_named() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let hold = Hold::new();
+    mount_hold(&server, hold.payment()).await;
+    let result = cli(dir.path(), &server)
+        .args(["payments", "settle", RESOURCE, "--org", ORG, "--env", ENV])
+        .args(["--wallet", RESOURCE, "--execute", "--preimage-file"])
+        .arg(&file)
+        .assert()
+        .code(2);
+    assert!(stderr(&result).contains("different wallet"));
+    assert!(posted(&server, "/settle").await.is_empty());
 }
 
 #[tokio::test]
