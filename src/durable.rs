@@ -50,7 +50,7 @@ fn failed(what: &str, path: &Path, error: impl std::fmt::Display) -> Error {
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     faults::check(faults::Kind::Directory).map_err(|error| failed("directory", dir, error))?;
     require_private_files("Flushing a directory")?;
     File::open(dir)
@@ -60,7 +60,7 @@ fn sync_dir(dir: &Path) -> Result<()> {
 
 /// Flush a file that already exists and the directory entry that names it.
 pub fn resync(path: &Path) -> Result<()> {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     faults::check(faults::Kind::File).map_err(|error| failed("file", path, error))?;
     require_private_files("Flushing a file")?;
     File::open(path)
@@ -96,7 +96,7 @@ pub fn create_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = dir.join(format!(".{}.tmp", Uuid::new_v4()));
     let staged = (|| {
         let mut file = new_private(&temp)?;
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         faults::check(faults::Kind::File).map_err(|error| failed("file", &temp, error))?;
         file.write_all(bytes)
             .and_then(|()| file.sync_all())
@@ -113,7 +113,7 @@ pub fn create_new(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Failures that a test makes the flushes report.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod faults {
     use std::cell::Cell;
 
