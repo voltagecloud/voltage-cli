@@ -1373,21 +1373,25 @@ fn reserve_hold_hash(settings: &Settings, body: &Value, id: Uuid) -> Result<()> 
             // An earlier attempt may have failed to flush this file; confirm it now.
             return durable::resync(&path).map_err(|error| error.with_hint(retry_hint(id)));
         }
-        return Err(Error::usage(
-            "This payment hash already backs another hold invoice; a preimage must never be reused",
-        )
-        .with_hint(
-            "Create a new file with `voltage payments generate-preimage` for each invoice.",
-        ));
+        return Err(hash_conflict());
     }
     durable::create_new(&path, id.to_string().as_bytes()).map_err(|error| {
-        // A failed directory flush keeps the record. The retry finds it and confirms it,
-        // and a concurrent caller with the same ID may already have done so.
-        if path.exists() {
-            return error.with_hint(retry_hint(id));
+        // A failed directory flush keeps the record, and the retry confirms it. Only name
+        // the ID when the record is this payment's: a caller that lost the race to publish
+        // holds an ID that was never saved, and repeating it would be refused.
+        match read_private(&path) {
+            Ok(saved) if saved.trim() == id.to_string() => error.with_hint(retry_hint(id)),
+            Ok(_) => hash_conflict(),
+            Err(_) => error,
         }
-        error
     })
+}
+
+fn hash_conflict() -> Error {
+    Error::usage(
+        "This payment hash already backs another hold invoice; a preimage must never be reused",
+    )
+    .with_hint("Create a new file with `voltage payments generate-preimage` for each invoice.")
 }
 
 /// A kept reservation belongs to this payment ID. Repeating the command without `--id` draws
@@ -2776,6 +2780,52 @@ mod tests {
         // The creator's own retry and a later process find the same record.
         reserve_hold_hash(&settings, &body, first).unwrap();
         assert!(reserve_hold_hash(&settings, &body, other).is_err());
+    }
+
+    /// Two receives with the same hash and different generated IDs race to publish. The loser's
+    /// link fails after the winner's record exists; it must be refused as a conflict, with no
+    /// hint to repeat its own ID, which was never saved.
+    #[cfg(unix)]
+    #[test]
+    fn the_caller_that_loses_the_race_for_a_hash_is_refused_without_a_misleading_id() {
+        use crate::durable::faults;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc::channel;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+        let hash = "ef".repeat(32);
+        let body = json!({"payment_hash": hash});
+        let (winner, loser) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let record = dir.path().join(HOLD_HASH_DIR).join(format!("{hash}.json"));
+        let (reached, at_link) = channel();
+        let (resume, resumed) = channel();
+        let refused = std::thread::scope(|scope| {
+            let loser_run = scope.spawn(|| {
+                faults::pause_link(reached, resumed);
+                reserve_hold_hash(&settings, &body, loser)
+            });
+            // The loser has seen no record and stands at its link; the winner publishes now.
+            at_link.recv_timeout(faults::BOUND).unwrap();
+            reserve_hold_hash(&settings, &body, winner).unwrap();
+            let _ = resume.send(());
+            loser_run.join().unwrap()
+        });
+        let error = refused.unwrap_err();
+        assert!(
+            error.to_string().contains("already backs another"),
+            "{error}"
+        );
+        let hint = error.hint.as_deref().unwrap_or_default();
+        assert!(
+            !hint.contains("--id") && !hint.contains(&loser.to_string()),
+            "{hint}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            winner.to_string()
+        );
+        reserve_hold_hash(&settings, &body, winner).unwrap();
     }
 
     /// A generated ID is unknown to the user, so the error of a kept reservation names it:
