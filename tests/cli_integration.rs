@@ -8644,37 +8644,41 @@ async fn promotion_refuses_a_check_body_with_flow_preference() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_promotion_read_sends_no_payment() {
-    let responses = [
-        ResponseTemplate::new(404).set_body_json(json!({"error":"not_found"})),
-        ResponseTemplate::new(500).set_body_json(json!({"error":"unavailable"})),
-        ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(5)),
+    let cases = [
+        (
+            ResponseTemplate::new(404).set_body_json(json!({"error":"not_found"})),
+            1,
+            "Voltage API returned HTTP 404",
+        ),
+        (
+            ResponseTemplate::new(500).set_body_json(json!({"error":"unavailable"})),
+            1,
+            "Voltage API returned HTTP 500",
+        ),
+        (
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(5)),
+            4,
+            "HTTP read request failed: no response within --timeout",
+        ),
     ];
-    for (index, response) in responses.into_iter().enumerate() {
+    for (response, code, diagnostic) in cases {
         let (server, dir) = fixture().await;
         submit_check(&server, dir.path()).await;
         let saved = std::fs::read(dir.path().join(format!("requests/{RESOURCE}.json"))).unwrap();
-        server
-            .register(
-                Mock::given(method("GET"))
-                    .and(path(payment_path()))
-                    .respond_with(response),
-            )
-            .await;
-        let mut command = cli(dir.path(), &server);
-        if index == 2 {
-            command.args(["--timeout", "1"]);
-        }
-        let result = command
+        respond_once(&server, route("GET", payment_path()), response).await;
+        let result = cli(dir.path(), &server)
             .args(promote_args())
+            .args(["--timeout", "1"])
             .write_stdin(check_body().to_string())
             .assert()
-            .failure();
-        assert!(!stderr(&result).is_empty());
-        assert_eq!(requests_with(&server, "POST").await, 1, "case {index}");
+            .code(code);
+        assert_eq!(json_error(&result)["error"]["message"], diagnostic);
+        assert_eq!(requests_with(&server, "GET").await, 1, "{diagnostic}");
+        assert_eq!(requests_with(&server, "POST").await, 1, "{diagnostic}");
         assert_eq!(
             std::fs::read(dir.path().join(format!("requests/{RESOURCE}.json"))).unwrap(),
             saved,
-            "case {index}"
+            "{diagnostic}"
         );
     }
 }
@@ -8698,9 +8702,18 @@ async fn a_failed_journal_rewrite_sends_no_payment() {
         .args(promote_args())
         .write_stdin(check_body().to_string())
         .assert()
-        .failure();
+        .code(2);
     std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(!stderr(&result).is_empty());
+    let error = json_error(&result);
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!(
+            "Cannot reserve output {}/{RESOURCE}.",
+            journal.display()
+        )),
+        "{message}"
+    );
+    assert_eq!(requests_with(&server, "GET").await, 1);
     assert_eq!(requests_with(&server, "POST").await, 1);
     assert_eq!(
         std::fs::read(journal.join(format!("{RESOURCE}.json"))).unwrap(),
