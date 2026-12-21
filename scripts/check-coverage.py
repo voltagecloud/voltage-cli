@@ -10,7 +10,7 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 METHODS = {'get', 'post', 'put', 'patch', 'delete', 'head', 'options'}
-EXPECTED_OPERATIONS = 47
+EXPECTED_OPERATIONS = 52
 
 # Commands that talk to the auth service or only to local state, with the routes they call.
 # `auth.rs` is the source; its contract test pins the same endpoints.
@@ -20,13 +20,16 @@ AUTH_COMMANDS = [
     ('voltage auth status', []),
     ('voltage auth import-key', []),
     ('voltage organizations list', [('GET', '/api/v1/users/current')]),
+    ('voltage organizations get', [('GET', '/api/v1/users/current')]),
     ('voltage environments list', [('POST', '/api/v1/oauth/token'), ('GET', '/api/v1/organizations/{organization_id}/environments')]),
+    ('voltage environments get', [('POST', '/api/v1/oauth/token'), ('GET', '/api/v1/organizations/{organization_id}/environments')]),
     ('voltage context', []),
     ('voltage profiles create NAME', []),
     ('voltage profiles get NAME', []),
     ('voltage profiles list', []),
     ('voltage profiles delete NAME', []),
     ('voltage completions SHELL', []),
+    ('voltage feedback', []),
 ]
 # Commands that use the coinprice service, with the routes they call.
 PRICE_COMMANDS = [
@@ -104,15 +107,21 @@ lines += [
     '',
     'IDs are positional, or passed as `--id ID`; enclosing scope uses flags. Paths are relative to the API base URL (`https://voltageapi.com/v1`, overridable with `--api-url`).',
     '',
-    '| Command | Method | Path |',
-    '|---|---|---|',
+    '| Command | Method | Path | Query flags |',
+    '|---|---|---|---|',
 ]
 for oid, entry in registry.items():
     method, path = operations[oid]
     name = 'voltage ' + ' '.join(entry['command'])
     if entry.get('target'):
         name += ' ' + entry['target'].upper()
-    lines.append(f'| `{name}` | {method} | `{path}` |')
+    item = spec['paths'][path]
+    parameters = item.get('parameters', []) + item[method.lower()].get('parameters', [])
+    aliases = {'environment_id': 'env', 'environment_ids': 'env',
+               'wallet_id': 'wallet', 'line_of_credit_id': 'credit-line'}
+    flags = ', '.join('`--' + aliases.get(p['name'], p['name'].replace('_', '-')) + '`'
+                      for p in parameters if p['in'] == 'query' and p['name'] != 'stream_token')
+    lines.append(f'| `{name}` | {method} | `{path}` | {flags} |')
 expected = '\n'.join(lines) + '\n'
 if '--write' in sys.argv:
     (root / 'docs/commands.md').write_text(expected)

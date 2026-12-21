@@ -5,30 +5,45 @@ use crate::{
     api::{self, Execution, SubmissionState},
     auth::{self, Discovery, Resolver},
     cli::{
-        self, AuthCommand, Command, ConvertFlags, GlobalFlags, Invocation, LocalCommand,
-        ParseFailure, PriceFlags, ProfileCommand,
+        self, AuthCommand, Command, ContextFlags, ContextFormat, ConvertFlags, DiscoveryCommand,
+        FeedbackFlags, GlobalFlags, Invocation, LocalCommand, ParseFailure, PriceFlags,
+        ProfileCommand,
     },
-    config::{self, Profile, Scope, Settings},
+    config::{self, Precedence, Profile, Scope, Settings},
     context,
-    error::CredentialSources,
-    output::{Envelope, Output, OutputFormat, report_error, write_stdout},
+    error::{CredentialSources, ErrorKind},
+    feedback::{self, Reporter},
+    greeting,
+    output::{Envelope, NextStep, Output, OutputFormat, report_error, write_stdout},
     pick,
     price::{PRICE_URL, PriceService},
-    terminal::Terminal,
+    style::ColorChoice,
     wallet_currency, wallet_shortlist,
 };
 use serde::Serialize;
+use serde_json::Value;
 use std::process::ExitCode;
 
 const BINARY_NAME: &str = "voltage";
 
 pub async fn run() -> ExitCode {
     let json_errors = cli::json_errors_requested(std::env::args_os());
-    let invocation = match Invocation::from_env() {
+    feedback::report_panics(Reporter::detect(feedback::interactive(json_errors)));
+    let color = ColorChoice::requested(std::env::args_os())
+        .with_environment(|name| std::env::var(name).ok());
+    if let Some(global) = greeting::wanted(&std::env::args_os().collect::<Vec<_>>()) {
+        return match greeting::show(&global) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(error, OutputFormat::Table, color),
+        };
+    }
+    let invocation = match Invocation::from_env(color) {
         Ok(invocation) => invocation,
-        Err(failure) => return fail_parse(failure, json_errors),
+        Err(failure) => return fail_parse(failure, json_errors, color),
     };
     let format = invocation.global.output_format();
+    let color = invocation.global.color();
+    let quiet = invocation.global.quiet;
     let submission = SubmissionState::default();
     // Biased, with the interrupt first: tokio installs the SIGINT handler when `ctrl_c` is
     // first polled. Polled second, a command that reaches a prompt without awaiting would leave
@@ -52,15 +67,24 @@ pub async fn run() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.is_stdout_closed() => ExitCode::SUCCESS,
-        Err(error) => fail(error, format),
+        // Ctrl-C is how a watch ends; it keeps the interrupt's exit code without an error.
+        Err(error) if error.kind == ErrorKind::Interrupted && submission.is_watching() => {
+            if !quiet {
+                eprintln!("Stopped watching payments.");
+            }
+            process_exit(error.kind.exit_code())
+        }
+        Err(error) => fail(error, format, color),
     }
 }
 
-fn fail_parse(failure: ParseFailure, json_errors: bool) -> ExitCode {
+fn fail_parse(failure: ParseFailure, json_errors: bool, color: ColorChoice) -> ExitCode {
     match failure {
-        ParseFailure::Validation(error) => fail(error, OutputFormat::select(json_errors, None)),
+        ParseFailure::Validation(error) => {
+            fail(error, OutputFormat::select(json_errors, None), color)
+        }
         ParseFailure::Clap(error) if error.use_stderr() && json_errors => {
-            fail(Error::usage(error.to_string()), OutputFormat::Json)
+            fail(Error::usage(error.to_string()), OutputFormat::Json, color)
         }
         ParseFailure::Clap(error) => {
             let writes_stdout = !error.use_stderr();
@@ -70,14 +94,14 @@ fn fail_parse(failure: ParseFailure, json_errors: bool) -> ExitCode {
                 Err(io) if writes_stdout && io.kind() == std::io::ErrorKind::BrokenPipe => {
                     ExitCode::SUCCESS
                 }
-                Err(io) => fail(io.into(), OutputFormat::select(false, None)),
+                Err(io) => fail(io.into(), OutputFormat::select(false, None), color),
             }
         }
     }
 }
 
-fn fail(error: Error, format: OutputFormat) -> ExitCode {
-    report_error(&error, format);
+fn fail(error: Error, format: OutputFormat, color: ColorChoice) -> ExitCode {
+    report_error(&error, format, color);
     process_exit(error.kind.exit_code())
 }
 
@@ -102,10 +126,16 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
             global.output_format(),
             global.show_secrets,
             global.output_file.as_deref().filter(|_| reserve),
+            global.color(),
+            global.quiet,
         )
     };
+    // Feedback needs neither configuration nor credentials.
+    if let Command::Local(LocalCommand::Feedback(flags)) = &command {
+        return file_feedback(flags, &global, output(true)?);
+    }
     // Price commands need neither configuration nor credentials.
-    let command = match PriceQuery::try_from(command) {
+    let mut command = match PriceQuery::try_from(command) {
         Ok(query) => {
             let mut out = output(true)?;
             let envelope = query.run(&global).await?;
@@ -113,7 +143,7 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
         }
         Err(command) => command,
     };
-    let mut session = Session::open(&command, &global, submission).await?;
+    let mut session = Session::open(&mut command, &global, submission).await?;
     match command {
         Command::Api(api) if api.all_orgs => {
             let mut out = output(true)?;
@@ -128,12 +158,49 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
             let mut out = output(!execution.describes())?;
             api::execute(&api, execution, &global, resolver, &session.scope, &mut out).await
         }
+        // Dotenv lines for another tool, not a result envelope.
+        Command::Local(LocalCommand::Context(ContextFlags {
+            format: Some(ContextFormat::Env),
+        })) => write_stdout(
+            context::inspect(&session.settings, &global)?
+                .dotenv()?
+                .as_bytes(),
+        ),
         Command::Local(local) => {
             let mut out = output(true)?;
             let envelope = session.local(local).await?;
             out.write(envelope, &[])
         }
     }
+}
+
+/// `voltage feedback`: a person at a terminal reads two links; anything else gets the report.
+fn file_feedback(flags: &FeedbackFlags, global: &GlobalFlags, mut out: Output) -> Result<()> {
+    let terminal = global.terminal();
+    // One test decides who is filing and what is shown, so a person never gets a report
+    // marked as an agent's, and `--no-input` gets the report rather than the links.
+    let person = out.on_terminal() && terminal.can_prompt();
+    let filed = feedback::run(flags, person);
+    if person {
+        return out.preface(&filed.lines(terminal.glyphs().step));
+    }
+    out.write(Envelope::local(filed)?, &[])
+}
+
+/// Commands that save the organization, environment, and account their flags name. A flag
+/// over a set variable is what such a command is for, so only the configuration directory,
+/// which decides where it saves, still warns.
+fn saves_selection(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Local(
+            LocalCommand::Auth {
+                command: AuthCommand::ImportKey(_),
+            } | LocalCommand::Profiles {
+                command: ProfileCommand::Create { .. },
+            }
+        )
+    )
 }
 
 /// One command once its configuration is read and its scope is complete: what the flags
@@ -149,14 +216,27 @@ struct Session<'a> {
 
 impl<'a> Session<'a> {
     /// Read the configuration and select the scope, then ask for any scope the command needs
-    /// and lacks. The scope does not change after this.
+    /// and lacks, and for the wallet a wallet read acts on. The scope does not change after
+    /// this.
     async fn open(
-        command: &Command,
+        command: &mut Command,
         global: &'a GlobalFlags,
         submission: &'a SubmissionState,
     ) -> Result<Self> {
-        let settings = Settings::open(config::directory(global.config_dir.clone())?)?;
+        let (dir, dir_source) = config::sourced_directory(global.config_dir.clone())?;
+        let settings = Settings::open(dir)?;
         let (mut scope, sources) = settings.sourced_scope(global.scope_selection())?;
+        let mut ignored = context::ignored_variables(global, &sources, dir_source);
+        if saves_selection(command) {
+            ignored.retain(|variable| {
+                matches!(
+                    variable.precedence,
+                    Precedence::Profile | Precedence::Flag("--config-dir")
+                )
+            });
+        }
+        // Before any prompt or request, so the warning precedes what the command does.
+        context::warn_ignored(global, &ignored);
         let credential_sources = auth::environment_key_sources(global, &sources);
         let resolver = Resolver {
             settings: &settings,
@@ -206,29 +286,69 @@ impl<'a> Session<'a> {
             ),
             LocalCommand::Auth {
                 command: AuthCommand::Status,
-            } => Envelope::local(auth::status(&self.settings, scope, global)?),
+            } => Envelope::local(auth::status(&self.settings, scope, global)?)
+                .map(|status| status.titled("voltage auth status")),
             LocalCommand::Auth {
                 command: AuthCommand::ImportKey(flags),
             } => {
                 Envelope::local(auth::import_key(&mut self.settings, scope, &flags, global).await?)
             }
-            LocalCommand::Organizations { .. } => Envelope::local(
-                self.resolver()
-                    .discover(scope, Discovery::Organizations)
-                    .await?,
-            ),
-            LocalCommand::Environments { .. } => Envelope::local(
-                self.resolver()
-                    .discover(scope, Discovery::Environments)
-                    .await?,
-            ),
-            LocalCommand::Context => Envelope::settings(context::inspect(&self.settings, global)?),
+            LocalCommand::Organizations { command } => {
+                discover(self.resolver(), scope, Discovery::Organizations, command).await
+            }
+            LocalCommand::Environments { command } => {
+                discover(self.resolver(), scope, Discovery::Environments, command).await
+            }
+            LocalCommand::Context(_) => {
+                Envelope::settings(context::inspect(&self.settings, global)?)
+                    .map(|context| context.titled("voltage context"))
+            }
             LocalCommand::Profiles { command } => {
-                profiles(command, &mut self.settings, scope, global.terminal()).await
+                profiles(command, &mut self.settings, scope, global).await
             }
             LocalCommand::Completions { .. }
+            | LocalCommand::Feedback(_)
             | LocalCommand::Price(_)
             | LocalCommand::Convert(_) => Err(Error::usage("This command needs no configuration")),
+        }
+    }
+}
+
+/// `organizations` or `environments`: the whole listing, or the one the scope selects. The
+/// auth service lists them but has no route for one, so `get` finds it in the listing.
+async fn discover(
+    resolver: Resolver<'_>,
+    scope: &Scope,
+    what: Discovery,
+    command: DiscoveryCommand,
+) -> Result<Envelope> {
+    let selected = match (command, what) {
+        (DiscoveryCommand::List, _) => None,
+        (DiscoveryCommand::Get, Discovery::Organizations) => Some(scope.require_org()?),
+        (DiscoveryCommand::Get, Discovery::Environments) => Some(scope.single_env()?),
+    };
+    let listed = resolver.discover(scope, what, command).await?;
+    let Some(id) = selected else {
+        return Envelope::local(listed);
+    };
+    // Compare parsed IDs, so a listing that spells a UUID in capitals still matches.
+    let found = pick::items(&listed).iter().find(|item| {
+        item.get("id")
+            .and_then(Value::as_str)
+            .and_then(|listed| listed.parse::<uuid::Uuid>().ok())
+            == Some(id)
+    });
+    match found {
+        Some(item) => Envelope::local(item),
+        None => {
+            let (noun, list) = match what {
+                Discovery::Organizations => ("Organization", "voltage organizations list"),
+                Discovery::Environments => ("Environment", "voltage environments list"),
+            };
+            Err(
+                Error::usage(format!("{noun} {id} is not visible to this login"))
+                    .with_hint(format!("`{list}` shows the ones it can see.")),
+            )
         }
     }
 }
@@ -298,8 +418,9 @@ async fn profiles(
     command: ProfileCommand,
     settings: &mut Settings,
     scope: &Scope,
-    terminal: Terminal,
+    global: &GlobalFlags,
 ) -> Result<Envelope> {
+    let terminal = global.terminal();
     if let ProfileCommand::Create { name } = command {
         settings
             .create_profile(&name, terminal, |settings| {
@@ -310,9 +431,31 @@ async fn profiles(
                 })
             })
             .await?;
-        return Envelope::local(ProfileCreated {
+        // A command that uses the new profile, with the same configuration directory.
+        let config_dir = global
+            .config_dir
+            .as_ref()
+            .map(|dir| {
+                format!(
+                    " --config-dir {}",
+                    config::shell_word(&dir.to_string_lossy())
+                )
+            })
+            .unwrap_or_default();
+        let next = NextStep {
+            what: "Use it",
+            command: format!(
+                "voltage wallets list --profile {}{config_dir}",
+                config::shell_word(&name)
+            ),
+        };
+        let created = Envelope::local(ProfileCreated {
             profile: name,
             created: true,
+        })?;
+        return Ok(Envelope {
+            next: Some(next),
+            ..created
         });
     }
     let _lock = settings.lock(terminal).await?;
@@ -363,7 +506,7 @@ mod tests {
         // Any other command comes back unchanged, so `execute` can go on with it.
         assert!(matches!(
             PriceQuery::try_from(command(&["voltage", "context"])),
-            Err(Command::Local(LocalCommand::Context))
+            Err(Command::Local(LocalCommand::Context(_)))
         ));
         assert!(matches!(
             PriceQuery::try_from(command(&["voltage", "wallets", "list"])),

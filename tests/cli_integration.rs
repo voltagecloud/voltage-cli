@@ -21,9 +21,7 @@ use tempfile::TempDir;
 #[cfg(unix)]
 use tokio::sync::Notify;
 use voltage_cli::{
-    config::{
-        self, Account, AccountKind, Config, Credential, CredentialStore, Login, Profile, Settings,
-    },
+    config::{self, Account, AccountKind, Credential, CredentialStore, Login, Profile, Settings},
     registry::{AuthScheme, Method, OPERATIONS, OperationId, ResourceTarget},
     secret::Secret,
 };
@@ -110,6 +108,48 @@ fn version_leads_with_the_cargo_version_and_marks_the_build_separately() {
 }
 
 #[test]
+fn feedback_prints_a_scrubbed_issue_link_without_configuration_or_a_browser() {
+    let dir = private_tempdir();
+    let wallet = "6f1c2a9e-1b2d-4c3e-8f40-0a1b2c3d4e5f";
+    // An unreadable configuration directory does not matter: feedback reads no settings.
+    let result = Command::new(assert_cmd::cargo::cargo_bin!("voltage"))
+        .arg("--config-dir")
+        .arg(dir.path().join("missing"))
+        .args([
+            "feedback", "--json", "--title", "Wallet", "--", "wallets", "get",
+        ])
+        .args([wallet, "--profile", "secret-profile", "--json"])
+        .assert()
+        .success();
+    let output = json_stdout(&result);
+    let data = &output["data"];
+    assert_eq!(data["opened"], false);
+    assert_eq!(data["reporter"], "agent");
+    assert_eq!(data["labels"], json!(["bug"]));
+    let url = data["url"].as_str().unwrap();
+    assert!(
+        url.starts_with(
+            "https://github.com/voltagecloud/voltage-cli/issues/new?title=Wallet&body="
+        )
+    );
+    let body = data["body"].as_str().unwrap();
+    assert!(
+        body.contains("- Command: `voltage wallets get --profile --json`"),
+        "{body}"
+    );
+    assert!(
+        body.contains("- [x] An AI agent wrote this report"),
+        "{body}"
+    );
+    let stdout = stdout(&result);
+    assert!(
+        !stdout.contains(wallet) && !stdout.contains("secret-profile"),
+        "{stdout}"
+    );
+    assert!(result.get_output().stderr.is_empty());
+}
+
+#[test]
 fn human_runtime_errors_have_a_prefix_and_safe_hint() {
     let dir = private_tempdir();
     let result = Command::new(assert_cmd::cargo::cargo_bin!("voltage"))
@@ -126,6 +166,111 @@ fn human_runtime_errors_have_a_prefix_and_safe_hint() {
     // The hint names the command that finds the missing value.
     assert!(error.contains("hint: Find your organization ID with `voltage organizations list`"));
     assert!(!error.contains("api_key"));
+}
+
+#[test]
+fn color_follows_the_flag_then_the_environment_and_never_reaches_json() {
+    let dir = private_tempdir();
+    let missing_org = |args: &[&str], env: &[(&str, &str)]| {
+        let mut cmd = Command::from_std(human_process_at(dir.path(), "http://127.0.0.1:9"));
+        let result = cmd
+            .envs(env.iter().copied())
+            .args(args)
+            .args(["wallets", "list"])
+            .assert()
+            .code(2);
+        stderr(&result)
+    };
+    let plain = missing_org(&["--output", "table"], &[]);
+    assert!(plain.starts_with("error: --org is required") && !plain.contains('\u{1b}'));
+    for (args, env, colored) in [
+        (&["--color", "always"][..], &[][..], true),
+        (&[], &[("CLICOLOR_FORCE", "1")], true),
+        // A command-line choice beats the environment either way.
+        (&["--color", "always"], &[("NO_COLOR", "1")], true),
+        (&["--color=never"], &[("CLICOLOR_FORCE", "1")], false),
+        (&["--no-color"], &[("CLICOLOR_FORCE", "1")], false),
+        (&[], &[("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")], false),
+        (&[], &[("FORCE_COLOR", "1")], true),
+        // FORCE_COLOR=0 beats CLICOLOR_FORCE; NO_COLOR and a flag beat FORCE_COLOR.
+        (&[], &[("FORCE_COLOR", "0"), ("CLICOLOR_FORCE", "1")], false),
+        (&[], &[("FORCE_COLOR", "1"), ("NO_COLOR", "1")], false),
+        (&["--color", "never"], &[("FORCE_COLOR", "1")], false),
+        (&["--color", "auto"], &[], false),
+    ] {
+        let shown = missing_org(&[&["--output", "table"], args].concat(), env);
+        assert_eq!(shown.contains('\u{1b}'), colored, "{args:?} {env:?}");
+        // Color decorates labels; the words are unchanged.
+        assert_eq!(strip_styles(&shown), plain, "{args:?} {env:?}");
+    }
+    // JSON errors are byte-identical whatever color asks for.
+    let json = missing_org(&["--json"], &[]);
+    assert_eq!(
+        missing_org(
+            &["--json", "--color", "always"],
+            &[("CLICOLOR_FORCE", "1"), ("FORCE_COLOR", "3")]
+        ),
+        json
+    );
+    assert!(!json.contains('\u{1b}'));
+}
+
+#[test]
+fn help_and_parse_errors_follow_the_color_choice() {
+    let voltage = || {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("voltage"));
+        cmd.env_remove("NO_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("FORCE_COLOR")
+            .env_remove("COLORTERM")
+            .env("TERM", "xterm");
+        cmd
+    };
+    let help = |args: &[&str]| stdout(&voltage().args(args).arg("--help").assert().success());
+    assert!(!help(&[]).contains('\u{1b}'));
+    let colored = help(&["--color", "always"]);
+    assert!(colored.contains('\u{1b}'));
+    assert_eq!(strip_styles(&colored), help(&[]));
+    // Headers and usage are Voltage orange at the depth the terminal draws, else bold.
+    let help_with = |name: &str, value: &str, args: &[&str]| {
+        stdout(
+            &voltage()
+                .env(name, value)
+                .args(args)
+                .arg("--help")
+                .assert()
+                .success(),
+        )
+    };
+    let truecolor = help_with("COLORTERM", "truecolor", &["--color", "always"]);
+    assert!(
+        truecolor.contains("\u{1b}[1m\u{1b}[38;2;255;80;0mUsage:"),
+        "{truecolor:?}"
+    );
+    let ansi256 = help_with("TERM", "xterm-256color", &["--color", "always"]);
+    assert!(
+        ansi256.contains("\u{1b}[1m\u{1b}[38;5;202mUsage:"),
+        "{ansi256:?}"
+    );
+    assert!(colored.contains("\u{1b}[1mUsage:"), "{colored:?}");
+    // FORCE_COLOR=3 colors redirected help, in 24-bit color.
+    let forced = help_with("FORCE_COLOR", "3", &[]);
+    assert!(forced.contains("\u{1b}[38;2;255;80;0m"), "{forced:?}");
+    let typo = stderr(
+        &voltage()
+            .args(["--color=always", "paymnts"])
+            .assert()
+            .code(2),
+    );
+    assert!(typo.contains('\u{1b}') && strip_styles(&typo).starts_with("error:"));
+    let typo = stderr(
+        &voltage()
+            .args(["paymnts", "--no-color"])
+            .env("CLICOLOR_FORCE", "1")
+            .assert()
+            .code(2),
+    );
+    assert!(!typo.contains('\u{1b}'));
 }
 
 #[cfg(unix)]
@@ -201,6 +346,12 @@ fn human_process_at(dir: &Path, api_url: &str) -> std::process::Command {
         "VOLTAGE_STREAM_TOKEN",
         "VOLTAGE_CONFIG_DIR",
         "VOLTAGE_EXECUTE",
+        // A developer's color settings must not change the bytes tests compare.
+        "NO_COLOR",
+        "CLICOLOR",
+        "CLICOLOR_FORCE",
+        "FORCE_COLOR",
+        "COLORTERM",
     ] {
         cmd.env_remove(name);
     }
@@ -225,6 +376,23 @@ fn stdout(assertion: &Assert) -> String {
 
 fn stderr(assertion: &Assert) -> String {
     String::from_utf8_lossy(&assertion.get_output().stderr).into_owned()
+}
+
+/// Text without CSI sequences (`ESC [`, parameters, one final byte): the styles color adds
+/// and the line clearing a status line does.
+fn strip_styles(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("\u{1b}[") {
+        plain.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let parameters = after
+            .find(|c: char| !(c.is_ascii_digit() || c == ';' || c == '?'))
+            .unwrap_or(after.len());
+        rest = after.get(parameters + 1..).unwrap_or("");
+    }
+    plain.push_str(rest);
+    plain
 }
 
 fn unix_now() -> u64 {
@@ -366,10 +534,7 @@ async fn result_output_treats_an_early_closing_pipe_as_success_without_resubmitt
 }
 
 fn settings_at(dir: &Path) -> Settings {
-    Settings {
-        dir: dir.into(),
-        config: Config::default(),
-    }
+    Settings::open(dir.into()).unwrap()
 }
 
 /// A saved browser login stored in a private file, expired or good for ten minutes.
@@ -429,8 +594,14 @@ fn seeded_api_key(dir: &Path, name: &str, key: &str) -> Settings {
 }
 
 /// The saved login's access and refresh tokens.
+/// The credential saved on disk now. A `Settings` reads each secret once, so a read through
+/// one that read it before a command ran would not see what the command saved.
+fn saved_credential(settings: &Settings, name: &str) -> Option<Credential> {
+    settings_at(&settings.dir).read_credential(name).ok()
+}
+
 fn login_tokens(settings: &Settings, name: &str) -> (String, String) {
-    match settings.read_credential(name).unwrap() {
+    match saved_credential(settings, name).unwrap() {
         Credential::Login(login) => (
             login.access_token.expose().to_owned(),
             login.refresh_token.expose().to_owned(),
@@ -494,6 +665,8 @@ fn receive_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
     for op in OPERATIONS.iter() {
+        // Return the mock server to its pool with a fresh Tokio task budget.
+        tokio::task::yield_now().await;
         let (server, dir) = fixture().await;
         let target = if op.target == Some(ResourceTarget::WalletId) {
             WALLET
@@ -511,8 +684,16 @@ async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
             .replace("{line_id}", RESOURCE)
             .replace("{bill_id}", RESOURCE)
             .replace("{delivery_id}", RESOURCE)
-            .replace("{session_id}", RESOURCE);
-        let body = if op.id == OperationId::CreateWallet {
+            .replace("{session_id}", RESOURCE)
+            .replace("{scope}", "line_of_credit")
+            .replace("{resource_id}", RESOURCE);
+        let body = if op.id == OperationId::SetHoldInvoicePreference {
+            json!({"enabled":false})
+        } else if op.id == OperationId::SettlePayment {
+            json!({"operation_id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"})
+        } else if op.id == OperationId::CancelPayment {
+            json!({"operation_id":RESOURCE})
+        } else if op.id == OperationId::CreateWallet {
             json!({"id":RESOURCE,"environment_id":ENV,"line_of_credit_id":RESOURCE,"name":"wallet","network":"mutinynet","limit":0})
         } else {
             json!({"id":RESOURCE,"wallet_id":WALLET,"currency":"btc","type":"bolt11","data":{"payment_request":"example","amount":{"currency":"btc","amount":9223372036854775807i64}},"extension":{"preserved":true}})
@@ -552,6 +733,9 @@ async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
             .args(["--org", ORG, "--env", ENV, "--show-secrets"]);
         if op.target.is_some() {
             cmd.arg(target);
+        }
+        if op.has_parameter("scope") {
+            cmd.args(["--scope", "line_of_credit"]);
         }
         if op.path.contains("{webhook_id}") && op.target != Some(ResourceTarget::WebhookId) {
             cmd.args(["--webhook", RESOURCE]);
@@ -806,16 +990,52 @@ async fn profile_credentials_override_ambient_key_and_scope() {
         ok(json!([])),
     )
     .await;
-    cli(dir.path(), &server)
+    let profiled = cli(dir.path(), &server)
         .env("VOLTAGE_ORGANIZATION_ID", RESOURCE)
         .env("VOLTAGE_ENVIRONMENT_ID", RESOURCE)
-        .args(["wallets", "list", "--profile", "stage"])
+        .args(["wallets", "list", "--profile", "stage", "--quiet"])
         .assert()
         .success();
+    // Each ignored variable is named on stderr, even under --quiet; stdout stays the result.
+    assert_eq!(
+        stderr(&profiled),
+        "warning: VOLTAGE_ORGANIZATION_ID is set but ignored because --profile stage is selected\n\
+         warning: VOLTAGE_ENVIRONMENT_ID is set but ignored because --profile stage is selected\n\
+         warning: VOLTAGE_API_KEY is set but ignored because --profile stage is selected\n"
+    );
+    assert_eq!(json_stdout(&profiled)["data"], json!([]));
     cli(dir.path(), &server)
         .args(["wallets", "list", "--profile", "stage", "--env", RESOURCE])
         .assert()
         .code(2);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_flag_over_a_set_variable_warns_and_a_used_variable_does_not() {
+    let (server, dir) = fixture().await;
+    respond(
+        &server,
+        route("GET", wallets_path(ORG)).and(header("x-api-key", ACCOUNT_KEY)),
+        ok(json!([])),
+        2,
+    )
+    .await;
+    let flagged = cli(dir.path(), &server)
+        .env("VOLTAGE_ORGANIZATION_ID", RESOURCE)
+        .args(["wallets", "list", "--org", ORG])
+        .assert()
+        .success();
+    assert_eq!(
+        stderr(&flagged),
+        "warning: VOLTAGE_ORGANIZATION_ID is set but ignored because --org is given\n"
+    );
+    let ambient = cli(dir.path(), &server)
+        .env("VOLTAGE_ORGANIZATION_ID", ORG)
+        .args(["wallets", "list"])
+        .assert()
+        .success();
+    assert_eq!(stderr(&ambient), "");
     server.verify().await;
 }
 
@@ -836,6 +1056,8 @@ async fn profiles_are_created_from_scope_and_listed_without_ambient_state() {
     ];
     let created = cli(dir.path(), &server)
         .env_remove("VOLTAGE_API_KEY")
+        .env("VOLTAGE_ORGANIZATION_ID", RESOURCE)
+        .env("VOLTAGE_ENVIRONMENT_ID", RESOURCE)
         .args(create)
         .assert()
         .success();
@@ -843,11 +1065,25 @@ async fn profiles_are_created_from_scope_and_listed_without_ambient_state() {
         json_stdout(&created)["data"],
         json!({"profile":"stage","created":true})
     );
-    cli(dir.path(), &server)
+    // The flags name what the profile saves, so the variables they override are no surprise.
+    assert_eq!(stderr(&created), "");
+    // The directory decides where it saves, so a --config-dir over the variable still warns.
+    let duplicate = cli(dir.path(), &server)
         .env_remove("VOLTAGE_API_KEY")
+        .env("VOLTAGE_ORGANIZATION_ID", RESOURCE)
+        .env("VOLTAGE_CONFIG_DIR", dir.path().join("unused"))
         .args(create)
         .assert()
         .code(2);
+    let warnings: Vec<_> = stderr(&duplicate)
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        warnings,
+        ["warning: VOLTAGE_CONFIG_DIR is set but ignored because --config-dir is given"]
+    );
     let listed = cli(dir.path(), &server)
         .args(["profiles", "list"])
         .assert()
@@ -876,6 +1112,51 @@ async fn profiles_are_created_from_scope_and_listed_without_ambient_state() {
     let reloaded = Settings::open(settings.dir.clone()).unwrap();
     assert!(reloaded.config.profiles.is_empty());
     assert!(reloaded.config.accounts.contains_key(LOGIN_NAME));
+}
+
+#[tokio::test]
+async fn context_env_format_prints_only_set_scope_and_never_a_credential() {
+    let (server, dir) = fixture().await;
+    let mut settings = seeded_api_key(dir.path(), "stage", "stage-key");
+    settings.config.profiles.insert(
+        "stage".into(),
+        Profile {
+            organization_id: uuid(ORG),
+            environment_id: uuid(ENV),
+            account: "stage".into(),
+        },
+    );
+    settings.save().unwrap();
+    let env_format = |args: &[&str]| {
+        Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .args(["context", "--format", "env"])
+            .args(args)
+            .assert()
+    };
+
+    let profiled = env_format(&["--profile", "stage", "--wallet", WALLET]).success();
+    assert_eq!(
+        stdout(&profiled),
+        format!(
+            "VOLTAGE_ORGANIZATION_ID={ORG}\nVOLTAGE_ENVIRONMENT_ID={ENV}\nVOLTAGE_WALLET_ID={WALLET}\n"
+        )
+    );
+    // Neither the profile's saved key nor the ambient key is printed.
+    assert!(!stdout(&profiled).contains("stage-key"));
+    assert!(!stdout(&profiled).contains(ACCOUNT_KEY));
+
+    // An unset value is left out rather than printed empty.
+    let partial = env_format(&["--org", ORG]).success();
+    assert_eq!(stdout(&partial), format!("VOLTAGE_ORGANIZATION_ID={ORG}\n"));
+    assert_eq!(stdout(&env_format(&[]).success()), "");
+
+    let two = env_format(&["--org", ORG, "--env", ENV, "--env", RESOURCE]).code(2);
+    assert_eq!(stdout(&two), "");
+    assert!(
+        stderr(&two).contains("--format env takes one environment, but 2 are selected"),
+        "{}",
+        stderr(&two)
+    );
 }
 
 #[tokio::test]
@@ -1174,7 +1455,8 @@ async fn imported_keys_bind_their_scope_and_report_status_without_secrets() {
         ENV,
     ];
     let imported = cli(dir.path(), &server)
-        .env_remove("VOLTAGE_API_KEY")
+        .env("VOLTAGE_ORGANIZATION_ID", RESOURCE)
+        .env("VOLTAGE_ENVIRONMENT_ID", RESOURCE)
         .args(import)
         .args(["--credential-store", "file"])
         .write_stdin("  imported-secret \n")
@@ -1184,12 +1466,14 @@ async fn imported_keys_bind_their_scope_and_report_status_without_secrets() {
         json_stdout(&imported)["data"],
         json!({"account":"staging-key","imported":true})
     );
+    // The flags name what the key is bound to, so the variables they override are no surprise.
+    assert_eq!(stderr(&imported), "");
     let settings = Settings::open(dir.path().to_path_buf()).unwrap();
     let account = &settings.config.accounts["staging-key"];
     assert_eq!(account.kind, AccountKind::ApiKey);
     assert_eq!(account.store, CredentialStore::File);
     assert_eq!(account.organization_id, Some(uuid(ORG)));
-    let Credential::ApiKey(key) = settings.read_credential("staging-key").unwrap() else {
+    let Credential::ApiKey(key) = saved_credential(&settings, "staging-key").unwrap() else {
         panic!("expected an API key");
     };
     assert_eq!(key.expose(), "imported-secret");
@@ -1220,7 +1504,7 @@ async fn imported_keys_bind_their_scope_and_report_status_without_secrets() {
         .code(2);
     assert_eq!(json_error(&login)["error"]["message"], in_use);
     let settings = Settings::open(dir.path().to_path_buf()).unwrap();
-    let Credential::ApiKey(key) = settings.read_credential("staging-key").unwrap() else {
+    let Credential::ApiKey(key) = saved_credential(&settings, "staging-key").unwrap() else {
         panic!("expected an API key");
     };
     assert_eq!(key.expose(), "imported-secret");
@@ -1345,6 +1629,18 @@ async fn browser_device_login_handles_pending_and_slowdown_without_exposing_toke
     // Pending, then slow-down: the device grant interval is honored, never shortened.
     assert!(begin.elapsed() >= Duration::from_secs(20));
     assert_eq!(json_stdout(&login)["data"]["authenticated"], true);
+    // Redirected stderr keeps the plain lines, with no styles and no closing line.
+    let shown = stderr(&login);
+    assert!(
+        shown.contains(
+            "Open https://app.voltage.cloud/cli/authorize\nConfirm this code: ABCD-EFGH\n"
+        ),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("Logged in") && !shown.contains('\u{1b}'),
+        "{shown}"
+    );
     let combined = format!("{}{}", stdout(&login), stderr(&login));
     for secret in [
         "device-secret",
@@ -1580,12 +1876,12 @@ async fn logout_retains_credentials_on_revocation_failure_and_local_is_explicit(
         .args(["logout", "--account", LOGIN_NAME])
         .assert()
         .code(3);
-    assert!(settings.read_credential(LOGIN_NAME).is_ok());
+    assert!(saved_credential(&settings, LOGIN_NAME).is_some());
     cli(dir.path(), &server)
         .args(["logout", "--account", LOGIN_NAME, "--local"])
         .assert()
         .success();
-    assert!(settings.read_credential(LOGIN_NAME).is_err());
+    assert!(saved_credential(&settings, LOGIN_NAME).is_none());
 }
 
 /// A device login that is approved at once and signs in as `user_id`.
@@ -2040,6 +2336,18 @@ fn local_modes(pty: &std::fs::File) -> libc::tcflag_t {
     unsafe { modes.assume_init() }.c_lflag
 }
 
+/// The bytes waiting in a terminal's input queue, or `None` if the terminal cannot be asked.
+/// In canonical mode Linux counts only complete lines, so a test that checks this should end
+/// its input with a newline.
+#[cfg(unix)]
+fn queued_input(pty: &std::fs::File) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+    let mut queued: libc::c_int = 0;
+    // SAFETY: the descriptor is open, and FIONREAD writes one int to the pointer.
+    let asked = unsafe { libc::ioctl(pty.as_raw_fd(), libc::FIONREAD as _, &mut queued) };
+    (asked == 0).then(|| usize::try_from(queued).unwrap())
+}
+
 /// How a test delivers Ctrl-C to a child on a pseudo-terminal.
 #[cfg(unix)]
 #[derive(Clone, Copy)]
@@ -2164,6 +2472,91 @@ async fn typed_ctrl_c_at_the_hidden_key_prompt_reports_an_interruption() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hidden_key_prompt_saves_the_edited_key_without_showing_it() {
+    let (server, dir) = fixture().await;
+    let import = [
+        "auth",
+        "import-key",
+        "--account",
+        "k",
+        "--org",
+        ORG,
+        "--env",
+        ENV,
+        "--credential-store",
+        "file",
+    ];
+    // Ctrl-U clears the first attempt, and Backspace removes the X.
+    let keys = b"wrong\x15hidden-secX\x7fret\r";
+    let run = on_a_terminal(
+        dir.path(),
+        &server,
+        &import,
+        &[("Environment API key:", keys)],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.shown);
+    assert_eq!(run.modes.0, run.modes.1);
+    assert!(!run.shown.contains("hidden"), "{}", run.shown);
+    let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+    let Credential::ApiKey(key) = settings.read_credential("k").unwrap() else {
+        panic!("expected an API key");
+    };
+    assert_eq!(key.expose(), "hidden-secret");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hidden_key_prompt_refuses_a_key_over_its_limit_and_saves_nothing() {
+    // A paste far over the limit, ending in a newline, as from a file pasted by mistake. The
+    // read stops at the limit; the rest must not be left for the shell to run.
+    static TOO_LONG: [u8; 3001] = {
+        let mut paste = [b'k'; 3001];
+        paste[3000] = b'\r';
+        paste
+    };
+    let (server, dir) = fixture().await;
+    let import = [
+        "auth",
+        "import-key",
+        "--account",
+        "k",
+        "--org",
+        ORG,
+        "--env",
+        ENV,
+        "--credential-store",
+        "file",
+    ];
+    let run = on_a_terminal(
+        dir.path(),
+        &server,
+        &import,
+        &[("Environment API key:", &TOO_LONG)],
+    )
+    .await;
+    assert_eq!(run.code, Some(2), "{}", run.shown);
+    assert!(
+        run.shown.contains("The secret is longer than 1000 bytes"),
+        "{}",
+        run.shown
+    );
+    assert_eq!(run.modes.0, run.modes.1);
+    assert!(!run.shown.contains("kkkk"), "{}", run.shown);
+    // macOS revokes the terminal when the command, its session leader here, exits.
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            run.pending,
+            Some(0),
+            "the rest of the paste reached the shell"
+        );
+    }
+    let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+    assert!(settings.read_credential("k").is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupt_during_a_refresh_says_the_login_may_need_renewal() {
     let (server, dir) = fixture().await;
     seeded_login(dir.path(), &server, true);
@@ -2227,7 +2620,7 @@ async fn interrupt_during_a_logout_revoke_points_to_a_local_logout() {
             .contains("--local")
     );
     // The saved login is still there for the local logout the hint suggests.
-    assert!(settings.read_credential(LOGIN_NAME).is_ok());
+    assert!(saved_credential(&settings, LOGIN_NAME).is_some());
     server.verify().await;
 }
 
@@ -3848,6 +4241,54 @@ async fn api_rejections_lead_with_the_reason_and_keep_the_response_for_json() {
     assert_eq!(report["error"]["detail"]["data"], rejection);
 }
 
+#[test]
+fn a_redirected_context_table_is_plain_fields_without_a_card() {
+    let dir = private_tempdir();
+    let result = Command::from_std(human_process_at(dir.path(), "http://127.0.0.1:9"))
+        .args(["context", "--output", "table", "--color", "always"])
+        .assert()
+        .success();
+    let shown = stdout(&result);
+    assert!(strip_styles(&shown).starts_with("account "), "{shown}");
+    assert!(
+        !shown.contains("voltage context") && !shown.contains('╭'),
+        "{shown}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tables_follow_the_color_choice_on_stdout_and_strip_to_the_plain_table() {
+    let (server, dir) = fixture().await;
+    route("GET", payments_path())
+        .respond_with(ok(json!({"items": [
+            {"id": RESOURCE, "status": "completed", "amount": {"amount": 150000, "currency": "btc"}},
+            {"id": WALLET, "status": "failed", "amount": {"amount": 1500, "currency": "btc"}}
+        ], "has_more": false})))
+        .mount(&server)
+        .await;
+    let list = |color: &str| {
+        let result = Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .args([
+                "payments", "list", "--org", ORG, "--env", ENV, "--output", "table", "--color",
+                color,
+            ])
+            .assert()
+            .success();
+        stdout(&result)
+    };
+    let plain = list("auto");
+    assert!(!plain.contains('\u{1b}'), "{plain}");
+    assert!(
+        plain.contains("150 sats") && plain.contains("1.5 sats"),
+        "{plain}"
+    );
+    let colored = list("always");
+    assert!(colored.contains("\u{1b}[32mcompleted"), "{colored:?}");
+    assert!(colored.contains("\u{1b}[1m\u{1b}[31mfailed"), "{colored:?}");
+    assert_eq!(strip_styles(&colored), plain);
+    assert_eq!(list("never"), plain);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn human_output_fits_the_terminal_and_scrubs_api_text() {
     let (server, dir) = fixture().await;
@@ -3872,7 +4313,7 @@ async fn human_output_fits_the_terminal_and_scrubs_api_text() {
     assert_eq!(
         stdout(&listed),
         format!(
-            "{:<36}  {:<9}  AMOUNT\n{RESOURCE}  completed  150000 msats\n\
+            "{:<36}  {:<9}  AMOUNT\n{RESOURCE}  completed  150 sats\n\
              Hidden columns: created_at. Use a wider terminal or --json for every field.\n\
              1 result.\n",
             "ID", "STATUS"
@@ -3961,6 +4402,166 @@ async fn cursor_pagination_is_the_default_and_carries_filters_across_pages() {
     assert_eq!(pages[1]["data"]["items"][0]["id"], WALLET);
     assert!(!stderr(&result).contains("deprecated"));
     server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn payment_check_filter_is_optional_and_survives_cursor_pages() {
+    for value in [None, Some("true"), Some("false")] {
+        let (server, dir) = fixture().await;
+        for cursor in [None, Some("next")] {
+            let mut matcher = route("GET", payments_path())
+                .and(query_param("pagination", "cursor"))
+                .and(query_param("statuses[]", "approved"));
+            matcher = match value {
+                Some(value) => matcher.and(query_param("check_only", value)),
+                None => matcher.and(query_param_is_missing("check_only")),
+            };
+            matcher = match cursor {
+                Some(cursor) => matcher.and(query_param("cursor", cursor)),
+                None => matcher.and(query_param_is_missing("cursor")),
+            };
+            respond_once(
+                &server,
+                matcher,
+                ok(json!({
+                    "items": [], "has_more": cursor.is_none(),
+                    "next_cursor": if cursor.is_none() { Some("next") } else { None }
+                })),
+            )
+            .await;
+        }
+        let mut command = cli(dir.path(), &server);
+        command.args([
+            "payments",
+            "list",
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--statuses",
+            "approved",
+            "--all",
+        ]);
+        if let Some(value) = value {
+            command.args(["--check-only", value]);
+        }
+        command.assert().success();
+        server.verify().await;
+        let before = server.received_requests().await.unwrap().len();
+        cli(dir.path(), &server)
+            .args([
+                "payments",
+                "list",
+                "--org",
+                ORG,
+                "--env",
+                ENV,
+                "--check-only",
+                "invalid",
+            ])
+            .assert()
+            .code(2);
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn payment_ledger_omits_event_type_and_rejects_explicit_payment() {
+    let (server, dir) = fixture().await;
+    respond_once(
+        &server,
+        route(
+            "GET",
+            format!("/organizations/{ORG}/wallets/{WALLET}/ledger"),
+        )
+        .and(query_param_is_missing("event_type")),
+        ok(json!({"items": [{"id": RESOURCE}], "total": 1})),
+    )
+    .await;
+    let result = cli(dir.path(), &server)
+        .args(["wallets", "ledger", "list", WALLET, "--org", ORG])
+        .assert()
+        .success();
+    assert_eq!(json_stdout(&result)["data"]["items"][0]["id"], RESOURCE);
+    server.verify().await;
+    cli(dir.path(), &server)
+        .args([
+            "wallets",
+            "ledger",
+            "list",
+            WALLET,
+            "--org",
+            ORG,
+            "--event-type",
+            "payment",
+        ])
+        .assert()
+        .code(2);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adjustment_ledger_keeps_filters_when_paging_and_rejects_unknown_event_types() {
+    let (server, dir) = fixture().await;
+    for offset in [None, Some("1")] {
+        let mut matcher = route(
+            "GET",
+            format!("/organizations/{ORG}/wallets/{WALLET}/ledger"),
+        )
+        .and(query_param("event_type", "adjustment"))
+        .and(query_param("start_date", "2026-10-01T00:00:00Z"))
+        .and(query_param("end_date", "2026-10-22T00:00:00Z"))
+        .and(query_param("limit", "1"));
+        matcher = match offset {
+            Some(offset) => matcher.and(query_param("offset", offset)),
+            None => matcher.and(query_param_is_missing("offset")),
+        };
+        respond_once(
+            &server,
+            matcher,
+            ok(json!({
+                "items": [{"id": RESOURCE}], "limit": 1,
+                "offset": if offset.is_none() { 0 } else { 1 }, "total": 2
+            })),
+        )
+        .await;
+    }
+    cli(dir.path(), &server)
+        .args([
+            "wallets",
+            "ledger",
+            "list",
+            WALLET,
+            "--org",
+            ORG,
+            "--event-type",
+            "adjustment",
+            "--start-date",
+            "2026-10-01T00:00:00Z",
+            "--end-date",
+            "2026-10-22T00:00:00Z",
+            "--limit",
+            "1",
+            "--all",
+        ])
+        .assert()
+        .success();
+    server.verify().await;
+    let before = server.received_requests().await.unwrap().len();
+    cli(dir.path(), &server)
+        .args([
+            "wallets",
+            "ledger",
+            "list",
+            WALLET,
+            "--org",
+            ORG,
+            "--event-type",
+            "invented",
+        ])
+        .assert()
+        .code(2);
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4561,6 +5162,10 @@ async fn discovery_with_an_api_key_says_which_key_was_used() {
     for (args, command) in [
         (&["organizations", "list"][..], "organizations list"),
         (
+            &["organizations", "get", "--org", ORG][..],
+            "organizations get",
+        ),
+        (
             &["environments", "list", "--org", ORG][..],
             "environments list",
         ),
@@ -4787,6 +5392,10 @@ struct TerminalRun {
     modes: (libc::tcflag_t, libc::tcflag_t),
     shown: String,
     stdout: String,
+    /// Bytes still waiting in the terminal's input queue after the command exited, which the
+    /// shell would read as typed input. `None` where the terminal cannot be asked once the
+    /// command has exited: macOS revokes it when its session leader exits.
+    pending: Option<usize>,
 }
 
 /// Run a command with stdin and stderr on a pseudo-terminal and stdout piped. For each step,
@@ -4818,8 +5427,15 @@ async fn on_a_terminal_with(
     let (mut controller, terminal) = open_pty();
     let observer = controller.try_clone().unwrap();
     let before = local_modes(&observer);
+    let input_queue = terminal.try_clone().unwrap();
     let mut command = human_process_at(dir, &server.uri());
+    // A UTF-8 color terminal, whatever the test runner's own, so symbols are predictable.
     command
+        .env("TERM", "xterm-256color")
+        .env("LANG", "C.UTF-8")
+        .env_remove("LC_ALL")
+        .env_remove("LC_CTYPE")
+        .env_remove("VOLTAGE_SPINNER")
         .env_remove("VOLTAGE_EXECUTE")
         .args(args)
         .stdin(Stdio::from(terminal.try_clone().unwrap()))
@@ -4888,6 +5504,8 @@ async fn on_a_terminal_with(
     };
     let output = output.unwrap();
     let after = local_modes(&observer);
+    let pending = queued_input(&input_queue);
+    drop(input_queue);
     drop(command);
     let shown = tokio::time::timeout(Duration::from_secs(5), drain)
         .await
@@ -4898,6 +5516,7 @@ async fn on_a_terminal_with(
         modes: (before, after),
         shown,
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        pending,
     }
 }
 
@@ -5355,6 +5974,194 @@ async fn a_failed_wallet_listing_or_two_environments_end_the_pick_with_their_own
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_read_without_its_id_picks_the_wallet_and_a_change_still_names_it() {
+    let (server, dir) = fixture().await;
+    // Listed once for the pick and once for Esc; nothing else lists wallets.
+    respond(
+        &server,
+        route("GET", wallets_path(ORG)),
+        ok(json!([{"id": RESOURCE, "name": "ops"}, {"id": WALLET, "name": "Payroll"}])),
+        2,
+    )
+    .await;
+    respond_once(
+        &server,
+        route("GET", format!("{}/{WALLET}", wallets_path(ORG))),
+        ok(json!({"id": WALLET, "name": "Payroll"})),
+    )
+    .await;
+    let get = ["wallets", "get", "--org", ORG, "--output", "table"];
+
+    // The picked wallet is read and shown, and the flag that names it is suggested.
+    let picked = on_a_terminal(dir.path(), &server, &get, &[("Wallet:", b"Payroll\r")]).await;
+    assert_eq!(picked.code, Some(0), "{}", picked.shown);
+    assert!(picked.stdout.contains(WALLET), "{}", picked.stdout);
+    assert!(
+        picked
+            .shown
+            .contains(&format!("Next time, pass --wallet {WALLET}")),
+        "{}",
+        picked.shown
+    );
+    assert_eq!(picked.modes.0, picked.modes.1);
+
+    // Esc leaves the read without a wallet, and it stops as it did before the picker.
+    let escaped = on_a_terminal(dir.path(), &server, &get, &[("Wallet:", b"\x1b")]).await;
+    assert_eq!(escaped.code, Some(2), "{}", escaped.shown);
+    assert!(
+        escaped.shown.contains("wallets get needs a wallet ID"),
+        "{}",
+        escaped.shown
+    );
+
+    // JSON output, --no-input, and a change never ask, and stop before any request.
+    let delete = ["wallets", "delete", "--org", ORG, "--output", "table"];
+    for (args, extra) in [(&get, "--json"), (&get, "--no-input"), (&delete, "--quiet")] {
+        let mut args = args.to_vec();
+        args.push(extra);
+        let run = on_a_terminal(dir.path(), &server, &args, &[]).await;
+        assert_eq!(run.code, Some(2), "{args:?}: {}", run.shown);
+        assert!(run.shown.contains("needs a wallet ID"), "{args:?}");
+        assert!(!run.shown.contains("Wallet:"), "{args:?}");
+    }
+    // Off a terminal, the error is the same.
+    let result = cli(dir.path(), &server)
+        .args(["wallets", "ledger", "list", "--org", ORG])
+        .assert()
+        .code(2);
+    assert_eq!(
+        json_error(&result)["error"]["message"],
+        "wallets ledger list needs a wallet ID"
+    );
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn organizations_and_environments_get_pick_the_one_to_show_on_a_terminal() {
+    let auth = MockServer::start().await;
+    let (api, dir) = fixture().await;
+    seeded_login(dir.path(), &auth, false);
+    let organizations = json!({"organizations": [
+        {"id": ORG, "name": "Acme"}, {"id": OTHER_ORG, "name": "Beta"}
+    ]});
+    // Listed for the pick, then again to show the picked one.
+    respond(&auth, route("GET", "/users/current"), ok(organizations), 2).await;
+    let args = [
+        "organizations",
+        "get",
+        "--account",
+        LOGIN_NAME,
+        "--output",
+        "table",
+    ];
+    let run = on_a_terminal(dir.path(), &api, &args, &[("Organization:", b"Beta\r")]).await;
+    assert_eq!(run.code, Some(0), "{}", run.shown);
+    assert!(run.stdout.contains(OTHER_ORG), "{}", run.stdout);
+    assert!(!run.stdout.contains(ORG), "{}", run.stdout);
+    assert!(
+        run.shown
+            .contains(&format!("Next time, pass --org {OTHER_ORG}")),
+        "{}",
+        run.shown
+    );
+    auth.verify().await;
+
+    // An environment is picked within the organization the flag names.
+    let auth = MockServer::start().await;
+    seeded_login(dir.path(), &auth, false);
+    organization_exchange(&auth, LOGIN_ACCESS, ORG, "picker-access", 2).await;
+    respond(
+        &auth,
+        route("GET", format!("/organizations/{ORG}/environments")),
+        ok(json!([{"id": ENV, "name": "prod"}, {"id": RESOURCE, "name": "staging"}])),
+        2,
+    )
+    .await;
+    let args = [
+        "environments",
+        "get",
+        "--account",
+        LOGIN_NAME,
+        "--org",
+        ORG,
+        "--output",
+        "table",
+    ];
+    let run = on_a_terminal(dir.path(), &api, &args, &[("Environment:", b"staging\r")]).await;
+    assert_eq!(run.code, Some(0), "{}", run.shown);
+    assert!(run.stdout.contains(RESOURCE), "{}", run.stdout);
+    assert!(!run.stdout.contains(ENV), "{}", run.stdout);
+    assert!(!run.shown.contains("Organization:"), "{}", run.shown);
+    auth.verify().await;
+
+    // JSON output never asks, and reports the missing scope before any request.
+    let mut json = args.to_vec();
+    json.truncate(4);
+    json.push("--json");
+    let run = on_a_terminal(dir.path(), &api, &json, &[]).await;
+    assert_eq!(run.code, Some(2), "{}", run.shown);
+    assert!(
+        run.shown.contains("Exactly one --env is required"),
+        "{}",
+        run.shown
+    );
+    assert!(!run.shown.contains("Environment:"), "{}", run.shown);
+    assert_eq!(auth.received_requests().await.unwrap().len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn organizations_get_shows_the_selected_organization_and_never_asks_a_script() {
+    let auth = MockServer::start().await;
+    let (api, dir) = fixture().await;
+    seeded_login(dir.path(), &auth, false);
+    // The second ID is in capitals; it names the same organization as its lowercase form.
+    let organizations = json!({"organizations": [
+        {"id": ORG, "name": "Acme"},
+        {"id": "ABCDEFAB-ABCD-4BCD-8BCD-ABCDEFABCDEF", "name": "Beta"}
+    ]});
+    respond(&auth, route("GET", "/users/current"), ok(organizations), 3).await;
+    let get = |org: &str| {
+        cli(dir.path(), &api)
+            .args([
+                "organizations",
+                "get",
+                "--account",
+                LOGIN_NAME,
+                "--org",
+                org,
+            ])
+            .assert()
+    };
+    let shown = get(ORG).success();
+    let shown: Value = serde_json::from_slice(&shown.get_output().stdout).unwrap();
+    assert_eq!(shown["data"], json!({"id": ORG, "name": "Acme"}));
+    let shown = get("abcdefab-abcd-4bcd-8bcd-abcdefabcdef").success();
+    let shown: Value = serde_json::from_slice(&shown.get_output().stdout).unwrap();
+    assert_eq!(shown["data"]["name"], "Beta");
+
+    let result = get(RESOURCE).code(2);
+    let error = json_error(&result);
+    assert_eq!(
+        error["error"]["message"],
+        format!("Organization {RESOURCE} is not visible to this login")
+    );
+    assert_eq!(
+        error["error"]["hint"],
+        "`voltage organizations list` shows the ones it can see."
+    );
+
+    // Without an organization, a script gets the missing scope error and no request.
+    let result = cli(dir.path(), &api)
+        .args(["organizations", "get", "--account", LOGIN_NAME])
+        .assert()
+        .code(2);
+    assert_eq!(json_error(&result)["error"]["message"], "--org is required");
+    auth.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_signal_at_the_picker_restores_the_terminal() {
     let (server, dir) = fixture().await;
     Mock::given(method("GET"))
@@ -5415,10 +6222,21 @@ async fn a_payment_wait_on_a_terminal_shows_how_long_it_has_waited() {
     )
     .await;
     assert_eq!(run.code, Some(0), "{}", run.shown);
+    let shown = strip_styles(&run.shown);
     assert!(
-        run.shown
-            .contains("Waiting for the payment to be completed... 0s"),
-        "{}",
+        shown.contains("⠋ Waiting for the payment to be completed... 0s"),
+        "{shown}"
+    );
+    // Each status gets one line, and the wait ends with a symbol; color marks only words.
+    assert!(shown.contains("› sending · 0s"), "{shown}");
+    assert!(
+        shown.contains(&format!("⚡ Payment {RESOURCE} completed · ")),
+        "{shown}"
+    );
+    assert!(!shown.contains("status: sending"), "{shown}");
+    assert!(
+        run.shown.contains("\u{1b}[1m\u{1b}[33m⚡"),
+        "{:?}",
         run.shown
     );
     server.verify().await;
@@ -5426,7 +6244,1143 @@ async fn a_payment_wait_on_a_terminal_shows_how_long_it_has_waited() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn device_approval_on_a_terminal_shows_how_long_it_has_waited() {
+async fn a_submitted_payment_on_a_terminal_reads_as_a_timeline() {
+    let (server, dir) = fixture().await;
+    respond_once(&server, route("POST", payments_path()), accepted()).await;
+    route("GET", payment_path())
+        .respond_with(in_order(vec![
+            ok(json!({"id": RESOURCE, "status": "receiving"})),
+            ok(json!({"id": RESOURCE, "status": "receiving"})),
+            ok(json!({"id": RESOURCE, "status": "completed"})),
+        ]))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let args = receive_args(&["--wallet", WALLET, "--wait", "completed", "--execute"]);
+    let run = on_a_terminal(dir.path(), &server, &args, &[]).await;
+    assert_eq!(run.code, Some(0), "{}", run.shown);
+    let shown = strip_styles(&run.shown);
+    let accepted = shown
+        .find(&format!(
+            "› Payment {RESOURCE} accepted; waiting for completed\r\n"
+        ))
+        .expect(&shown);
+    let receiving = shown.find("› receiving · ").expect(&shown);
+    let done = shown
+        .find(&format!("⚡ Payment {RESOURCE} completed · "))
+        .expect(&shown);
+    assert!(accepted < receiving && receiving < done, "{shown}");
+    // An unchanged status is not repeated on a terminal.
+    assert_eq!(shown.matches("› receiving").count(), 1, "{shown}");
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_described_change_on_a_terminal_says_what_it_would_do() {
+    let (server, dir) = fixture().await;
+    let args = [
+        "wallets", "delete", WALLET, "--org", ORG, "--output", "table",
+    ];
+    let run = on_a_terminal(dir.path(), &server, &args, &[]).await;
+    assert_eq!(run.code, Some(6), "{}", run.shown);
+    let shown = strip_styles(&run.shown);
+    let summary = shown
+        .find("! Not sent: this would delete a wallet\r\n")
+        .expect(&shown);
+    assert!(
+        shown[summary..].starts_with(&format!(
+            "! Not sent: this would delete a wallet\r\n  wallet_id  {WALLET}\r\n\r\n"
+        )),
+        "{shown}"
+    );
+    // The details still follow on stdout, and the error line becomes how to send it.
+    assert!(run.stdout.contains("method"), "{}", run.stdout);
+    assert!(
+        shown.ends_with("› Send it: add --execute, or set VOLTAGE_EXECUTE=1\r\n"),
+        "{shown:?}"
+    );
+    assert!(!shown.contains("error:"), "{shown}");
+    assert!(
+        run.shown.contains("\u{1b}[1m\u{1b}[33m!"),
+        "{:?}",
+        run.shown
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // Redirected stderr keeps the error line, and nothing else changes.
+    let piped = Command::from_std(human_process_at(dir.path(), &server.uri()))
+        .env_remove("VOLTAGE_EXECUTE")
+        .args(args)
+        .assert()
+        .code(6);
+    let error = stderr(&piped);
+    assert!(error.starts_with("error: Described this change"), "{error}");
+    assert!(!error.contains("Not sent"), "{error}");
+
+    // On a terminal, JSON output gets neither the summary nor the line, only the JSON error.
+    let json = on_a_terminal(
+        dir.path(),
+        &server,
+        &["wallets", "delete", WALLET, "--org", ORG, "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(json.code, Some(6), "{}", json.shown);
+    assert!(json.shown.contains("\"exit_code\":6"), "{}", json.shown);
+    assert!(
+        !json.shown.contains("Not sent") && !json.shown.contains("Send it"),
+        "{}",
+        json.shown
+    );
+    // `--quiet` hides the summary but keeps how to send it.
+    let quiet = on_a_terminal(
+        dir.path(),
+        &server,
+        &[&args[..], &["--quiet"]].concat(),
+        &[],
+    )
+    .await;
+    assert_eq!(quiet.code, Some(6), "{}", quiet.shown);
+    let shown = strip_styles(&quiet.shown);
+    assert!(!shown.contains("Not sent"), "{shown}");
+    assert!(shown.contains("› Send it: add --execute"), "{shown}");
+}
+
+/// Run a command with stdin, stdout, and stderr all on one pseudo-terminal, as a person
+/// would, and return everything it showed.
+#[cfg(unix)]
+async fn fully_on_a_terminal(dir: &Path, server: &MockServer, args: &[&str]) -> String {
+    let (code, shown) = fully_on_a_terminal_ending(dir, server, args).await;
+    assert_eq!(code, Some(0), "{shown}");
+    shown
+}
+
+/// `fully_on_a_terminal`, for a command that may fail: its exit code and what it showed.
+#[cfg(unix)]
+async fn fully_on_a_terminal_ending(
+    dir: &Path,
+    server: &MockServer,
+    args: &[&str],
+) -> (Option<i32>, String) {
+    on_one_terminal(dir, server, args, false).await
+}
+
+/// Run a command with stdout and stderr on one pseudo-terminal, and stdin on it too when
+/// `stdin_too`, else empty: its exit code and what it showed.
+#[cfg(unix)]
+async fn on_one_terminal(
+    dir: &Path,
+    server: &MockServer,
+    args: &[&str],
+    stdin_too: bool,
+) -> (Option<i32>, String) {
+    use std::io::Read;
+    use std::process::Stdio;
+    let (mut controller, terminal) = open_pty();
+    let stdin = if stdin_too {
+        Stdio::from(terminal.try_clone().unwrap())
+    } else {
+        Stdio::null()
+    };
+    // A UTF-8 color terminal, whatever the test runner's own, as `on_a_terminal` pins it.
+    let child = human_process_at(dir, &server.uri())
+        .env("TERM", "xterm-256color")
+        .env("LANG", "C.UTF-8")
+        .env_remove("LC_ALL")
+        .env_remove("LC_CTYPE")
+        .env_remove("VOLTAGE_SPINNER")
+        .env("COLUMNS", "200")
+        .args(args)
+        .stdin(stdin)
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::from(terminal))
+        .spawn()
+        .unwrap();
+    let reader = tokio::task::spawn_blocking(move || {
+        let mut shown = Vec::new();
+        // Linux PTYs return EIO rather than EOF when the terminal end closes.
+        let _ = controller.read_to_end(&mut shown);
+        shown
+    });
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    let shown = strip_styles(&String::from_utf8_lossy(&reader.await.unwrap()));
+    (output.status.code(), shown)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn feedback_on_a_terminal_prints_the_search_and_issue_links() {
+    let (server, dir) = fixture().await;
+    let wallet = "6f1c2a9e-1b2d-4c3e-8f40-0a1b2c3d4e5f";
+    // A person at a terminal; `--no-browser` keeps the browser closed, so the issue link is
+    // printed.
+    let (code, shown) = on_one_terminal(
+        dir.path(),
+        &server,
+        &[
+            "feedback",
+            "--no-browser",
+            "--title",
+            "Broken",
+            "--",
+            "wallets",
+            "get",
+            wallet,
+        ],
+        true,
+    )
+    .await;
+    assert_eq!(code, Some(0), "{shown}");
+    // A person's report leaves the agent box unchecked.
+    assert!(
+        shown.contains("-+%5B+%5D+An+AI+agent+wrote+this+report"),
+        "{shown}"
+    );
+    // Each link is an OSC 8 hyperlink, so the URL follows the label inside its escape.
+    let search = shown.find("Search existing issues first: ").expect(&shown);
+    let file = shown.find("File the issue: ").expect(&shown);
+    assert!(
+        shown[search..file].contains("https://github.com/voltagecloud/voltage-cli/issues?q="),
+        "{shown}"
+    );
+    assert!(
+        shown[file..]
+            .contains("https://github.com/voltagecloud/voltage-cli/issues/new?title=Broken&body="),
+        "{shown}"
+    );
+    assert!(search < file, "{shown}");
+    assert!(!shown.contains(wallet), "{shown}");
+    assert!(!shown.contains("\"reporter\""), "{shown}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn feedback_that_cannot_ask_shows_the_agent_report_rather_than_the_links() {
+    let (server, dir) = fixture().await;
+    // With `--no-input`, or with stdin piped, nobody can be asked, so this is an agent's or a
+    // script's report: its fields, marked as an agent's, and no links for a person.
+    for (args, stdin_too) in [
+        (&["feedback", "--no-input", "--title", "Broken"][..], true),
+        (&["feedback", "--title", "Broken"][..], false),
+    ] {
+        let (code, shown) = on_one_terminal(dir.path(), &server, args, stdin_too).await;
+        assert_eq!(code, Some(0), "{shown}");
+        assert!(!shown.contains("File the issue: "), "{shown}");
+        assert!(!shown.contains("Search existing issues first: "), "{shown}");
+        assert!(shown.contains("agent"), "{shown}");
+        assert!(
+            shown.contains("- [x] An AI agent wrote this report")
+                || shown.contains("-+%5Bx%5D+An+AI+agent+wrote+this+report"),
+            "{shown}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_or_unreadable_price_leaves_the_estimate_out() {
+    let (server, dir) = fixture().await;
+    route("GET", format!("{}/{WALLET}", wallets_path(ORG)))
+        .respond_with(ok(json!({"id": WALLET, "name": "Treasury", "network": "mainnet",
+            "organization_id": ORG, "environment_id": ENV,
+            "balances": [{"available": {"amount": 150_000_000, "currency": "btc", "unit": "msats"}}]})))
+        .mount(&server)
+        .await;
+    route("GET", "/currency/BTCUSD/now")
+        .respond_with(in_order(vec![
+            ResponseTemplate::new(500),
+            ok(json!({"pair": "BTCUSD", "time": "2026-09-18T17:30:00Z", "price": "not a price"})),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    route("GET", payments_path())
+        .respond_with(ok(json!({"items": []})))
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let args = ["wallets", "get", WALLET, "--org", ORG, "--price-url", &uri];
+    for _ in 0..2 {
+        let shown = fully_on_a_terminal(dir.path(), &server, &args).await;
+        assert!(
+            shown.contains("Treasury\r\nAvailable 150,000 sats\r\n"),
+            "{shown}"
+        );
+        assert!(!shown.contains('≈'), "{shown}");
+    }
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirected_wallet_read_makes_no_extra_request() {
+    let (server, dir) = fixture().await;
+    route("GET", format!("{}/{WALLET}", wallets_path(ORG)))
+        .respond_with(ok(
+            json!({"id": WALLET, "name": "Treasury", "network": "mainnet",
+            "organization_id": ORG, "environment_id": ENV, "balances": []}),
+        ))
+        .expect(2)
+        .mount(&server)
+        .await;
+    route("GET", "/currency/BTCUSD/now")
+        .respond_with(ok(json!({})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    route("GET", payments_path())
+        .respond_with(ok(json!({"items": []})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let get = ["wallets", "get", WALLET, "--org", ORG, "--price-url", &uri];
+    cli(dir.path(), &server).args(get).assert().success();
+    Command::from_std(human_process_at(dir.path(), &uri))
+        .args(get)
+        .args(["--output", "table"])
+        .assert()
+        .success();
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_on_a_terminal_leads_with_its_balance_and_activity() {
+    let (server, dir) = fixture().await;
+    let wallet = |network: &str| {
+        json!({"id": WALLET, "name": "Treasury", "network": network,
+            "organization_id": ORG, "environment_id": ENV,
+            "balances": [{"available": {"amount": 150_000_000, "currency": "btc", "unit": "msats"}}]})
+    };
+    route("GET", format!("{}/{WALLET}", wallets_path(ORG)))
+        .respond_with(in_order(vec![ok(wallet("mainnet")), ok(wallet("signet"))]))
+        .mount(&server)
+        .await;
+    respond_once(
+        &server,
+        route("GET", "/currency/BTCUSD/now"),
+        ok(json!({"pair":"BTCUSD","time":"2026-09-18T17:30:00Z","price":"60000"})),
+    )
+    .await;
+    // The activity read asks as `payments list` does: the wallet's completed payments,
+    // newest first, by cursor. The first answers; the second fails, leaving its line out.
+    route("GET", payments_path())
+        .and(query_param("wallet_id", WALLET))
+        .and(query_param("statuses[]", "completed"))
+        .and(query_param("check_only", "false"))
+        .and(query_param("sort_order", "DESC"))
+        .and(query_param("pagination", "cursor"))
+        .and(query_param("limit", "100"))
+        .respond_with(in_order(vec![
+            ok(
+                json!({"items": [{"status": "completed", "created_at": "2020-01-01T00:00:00Z",
+                "data": {"amount": {"amount": 1000, "currency": "btc", "unit": "msats"}}}]}),
+            ),
+            ResponseTemplate::new(500),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let args = ["wallets", "get", WALLET, "--org", ORG, "--price-url", &uri];
+    let mainnet = fully_on_a_terminal(dir.path(), &server, &args).await;
+    assert!(
+        mainnet.contains(
+            "Treasury\r\nAvailable 150,000 sats  ≈ $90.00\r\n\
+             Activity  ▁▁▁▁▁▁▁▁▁▁▁▁▁▁  no completed payments in 14 days\r\n\r\n"
+        ),
+        "{mainnet}"
+    );
+    assert!(mainnet.contains("balances "), "{mainnet}");
+    // A test network gets no USD estimate, and a failed activity read no activity line.
+    let signet = fully_on_a_terminal(dir.path(), &server, &args).await;
+    assert!(
+        signet.contains("Treasury\r\nAvailable 150,000 sats\r\n\r\n"),
+        "{signet}"
+    );
+    assert!(!signet.contains("Activity"), "{signet}");
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_or_networkless_wallet_read_falls_back_to_the_invoice_prefix() {
+    let (server, dir) = fixture().await;
+    route("GET", payment_path())
+        .respond_with(ok(
+            json!({"id": RESOURCE, "status": "receiving", "wallet_id": WALLET,
+            "data": {"payment_request": EXAMPLE_INVOICE}}),
+        ))
+        .mount(&server)
+        .await;
+    // First the wallet read fails; then it answers without a network.
+    route("GET", format!("{}/{WALLET}", wallets_path(ORG)))
+        .respond_with(in_order(vec![
+            ResponseTemplate::new(404),
+            ok(json!({"id": WALLET})),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let args = [
+        "payments", "get", RESOURCE, "--org", ORG, "--env", ENV, "--qr",
+    ];
+    for _ in 0..2 {
+        let shown = fully_on_a_terminal(dir.path(), &server, &args).await;
+        assert!(shown.contains("● signet · Scan to pay"), "{shown}");
+    }
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_qr_code_on_a_terminal_is_framed_for_scanning_under_a_caption() {
+    let (server, dir) = fixture().await;
+    respond_once(&server, route("POST", payments_path()), accepted()).await;
+    route("GET", payment_path())
+        .respond_with(in_order(vec![
+            // `expiration` is the invoice's lifetime in seconds from `created_at`, as in the
+            // contract; this one is far enough off to count down during the test.
+            ok(
+                json!({"id": RESOURCE, "status": "receiving", "created_at": "2026-01-01T00:00:00Z",
+                "data": {
+                    "payment_request": EXAMPLE_INVOICE, "memo": "order 42",
+                    "amount": {"amount": 1_000_000, "currency": "btc", "unit": "msats"},
+                    "expiration": 4_000_000_000_u64
+                }}),
+            ),
+            ok(json!({"id": RESOURCE, "status": "completed"})),
+        ]))
+        .mount(&server)
+        .await;
+    let args = receive_args(&[
+        "--wallet",
+        WALLET,
+        "--amount",
+        "1000",
+        "--unit",
+        "sats",
+        "--qr",
+        "--wait",
+        "completed",
+        "--execute",
+    ]);
+    let run = on_a_terminal(dir.path(), &server, &args, &[]).await;
+    assert_eq!(run.code, Some(0), "{}", run.shown);
+    let shown = strip_styles(&run.shown);
+    assert!(
+        // The payment names no wallet, so no wallet is read and the invoice's signet prefix
+        // names the network.
+        shown.contains("● signet · Scan to pay · 1,000 sats · order 42 · expires in "),
+        "{shown}"
+    );
+    // Every code line is black on bright white, and the code has a blank quiet zone row.
+    let code: Vec<&str> = run
+        .shown
+        .lines()
+        .filter(|line| line.contains("\u{1b}[107m"))
+        .collect();
+    assert!(code.len() > 10, "{:?}", run.shown);
+    assert!(
+        code.iter().all(|line| line.contains("\u{1b}[30m")),
+        "{code:?}"
+    );
+    assert!(strip_styles(code[0]).trim().is_empty(), "{:?}", code[0]);
+    // Only the caption's dot takes signet's purple (256 colors on this terminal); the code has
+    // no frame.
+    assert!(run.shown.contains("\u{1b}[38;5;129m●"), "{:?}", run.shown);
+    assert!(!shown.contains('┏'), "{shown}");
+    // The wait counts down to the invoice's expiry.
+    assert!(shown.contains("· expires in "), "{shown}");
+    assert!(!shown.contains("Scan to pay:"), "{shown}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settled_payment_ends_with_its_closing_line_below_the_record() {
+    let (server, dir) = fixture().await;
+    route("GET", payment_path())
+        .respond_with(in_order(vec![
+            ok(json!({"id": RESOURCE, "status": "sending"})),
+            ok(json!({"id": RESOURCE, "status": "completed", "type": "bolt11"})),
+        ]))
+        .mount(&server)
+        .await;
+    let args = [
+        "payments",
+        "get",
+        RESOURCE,
+        "--org",
+        ORG,
+        "--env",
+        ENV,
+        "--wait",
+        "completed",
+    ];
+    let shown = fully_on_a_terminal(dir.path(), &server, &args).await;
+    let record = shown.find("type ").expect(&shown);
+    let closing = shown
+        .find(&format!("⚡ Payment {RESOURCE} completed · "))
+        .expect(&shown);
+    assert!(record < closing, "{shown}");
+    // Nothing follows the closing line.
+    assert_eq!(shown[closing..].trim_end().lines().count(), 1, "{shown}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_qr_code_for_a_ready_invoice_comes_last_so_it_stays_on_screen() {
+    let (server, dir) = fixture().await;
+    respond_once(&server, route("POST", payments_path()), accepted()).await;
+    route("GET", payment_path())
+        .respond_with(ok(
+            json!({"id": RESOURCE, "status": "receiving", "wallet_id": WALLET,
+            "data": {"payment_request": EXAMPLE_INVOICE}}),
+        ))
+        .mount(&server)
+        .await;
+    // The wallet names the network, which the signet prefix alone cannot.
+    respond_once(
+        &server,
+        route("GET", format!("{}/{WALLET}", wallets_path(ORG))),
+        ok(json!({"id": WALLET, "network": "mutinynet"})),
+    )
+    .await;
+    let args = receive_args(&[
+        "--wallet",
+        WALLET,
+        "--amount",
+        "1000",
+        "--unit",
+        "sats",
+        "--qr",
+        "--execute",
+    ]);
+    let shown = fully_on_a_terminal(dir.path(), &server, &args).await;
+    // The result's fields, then how the wait ended, then the caption and code.
+    let fields = shown.find("payment_request").expect(&shown);
+    let ready = shown
+        .find(&format!("✓ Payment {RESOURCE} ready"))
+        .expect(&shown);
+    let caption = shown.find("Scan to pay").expect(&shown);
+    assert!(fields < ready && ready < caption, "{shown}");
+    assert!(!shown[caption..].contains("payment_request"), "{shown}");
+    assert!(shown.contains("● mutinynet · Scan to pay"), "{shown}");
+    server.verify().await;
+}
+
+/// Two reads of a payments list: payment A receiving; then B new and A completed.
+#[cfg(unix)]
+async fn watched_payments(server: &MockServer) {
+    let a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    route("GET", payments_path())
+        .respond_with(in_order(vec![
+            ok(json!({"items": [{"id": a, "status": "receiving", "updated_at": "2026-10-20T00:00:00Z"}]})),
+            ok(json!({"items": [
+                {"id": b, "status": "receiving", "updated_at": "2026-10-20T00:00:01Z"},
+                {"id": a, "status": "completed", "updated_at": "2026-10-20T00:00:02Z"}
+            ]})),
+        ]))
+        .mount(server)
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirected_watch_writes_one_event_per_new_or_changed_payment() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let (server, dir) = fixture().await;
+    watched_payments(&server).await;
+    let mut child = process_at(dir.path(), &server.uri())
+        .args([
+            "payments",
+            "list",
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--watch",
+            "--interval",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let events = tokio::task::spawn_blocking(move || {
+        BufReader::new(stdout)
+            .lines()
+            .take(3)
+            .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+            .collect::<Vec<_>>()
+    });
+    let events = tokio::time::timeout(Duration::from_secs(10), events)
+        .await
+        .unwrap()
+        .unwrap();
+    let summary: Vec<(String, String, String)> = events
+        .iter()
+        .map(|event| {
+            (
+                event["event"].as_str().unwrap().to_owned(),
+                event["id"].as_str().unwrap().to_owned(),
+                event["data"]["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (
+                "snapshot".into(),
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+                "receiving".into()
+            ),
+            (
+                "new".into(),
+                "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(),
+                "receiving".into()
+            ),
+            (
+                "updated".into(),
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+                "completed".into()
+            ),
+        ]
+    );
+    assert!(events.iter().all(|event| event["outcome"] == "event"));
+    interrupt(&child);
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Stopped watching payments.\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watch_retries_a_server_error_and_ends_on_a_client_error() {
+    let (server, dir) = fixture().await;
+    let a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    // Every refresh asks for the most recently updated first. A gateway's HTML 502 and a
+    // 429 with `Retry-After` are retried; the change after them still arrives; a 403 ends it.
+    route("GET", payments_path())
+        .and(query_param("sort_key", "updated_at"))
+        .and(query_param("sort_order", "DESC"))
+        .respond_with(in_order(vec![
+            ok(json!({"items": [{"id": a, "status": "receiving"}]})),
+            ResponseTemplate::new(502).set_body_string("<html>Bad Gateway</html>"),
+            ResponseTemplate::new(429).insert_header("Retry-After", "1"),
+            ok(json!({"items": [{"id": a, "status": "completed"}]})),
+            ResponseTemplate::new(403).set_body_json(json!({"error": {"detail": "Forbidden"}})),
+        ]))
+        .expect(5)
+        .mount(&server)
+        .await;
+    let result = cli(dir.path(), &server)
+        .args([
+            "payments",
+            "list",
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--watch",
+            "--interval",
+            "1",
+        ])
+        .timeout(Duration::from_secs(20))
+        .assert()
+        .code(3);
+    let statuses: Vec<String> = stdout(&result)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|event| {
+            format!(
+                "{} {}",
+                event["event"].as_str().unwrap(),
+                event["data"]["status"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(statuses, ["snapshot receiving", "updated completed"]);
+    server.verify().await;
+}
+
+/// What a pseudo-terminal has shown so far, and whether it has closed.
+#[cfg(unix)]
+#[derive(Default)]
+struct Shown {
+    bytes: Vec<u8>,
+    closed: bool,
+}
+
+/// A pseudo-terminal's output, read on its own thread as it arrives.
+#[cfg(unix)]
+#[derive(Clone, Default)]
+struct Drained {
+    shown: Arc<std::sync::Mutex<Shown>>,
+    changed: Arc<std::sync::Condvar>,
+}
+
+#[cfg(unix)]
+impl Drained {
+    /// Block until `ready` holds for the output so far, the terminal closes, or `limit` passes.
+    fn until(&self, limit: Duration, ready: impl Fn(&str) -> bool) {
+        let guard = self.shown.lock().unwrap();
+        let _ = self
+            .changed
+            .wait_timeout_while(guard, limit, |shown| {
+                !shown.closed && !ready(&String::from_utf8_lossy(&shown.bytes))
+            })
+            .unwrap();
+    }
+
+    /// Everything the terminal showed, once the process has closed it.
+    fn finish(&self) -> String {
+        self.until(Duration::from_secs(10), |_| false);
+        String::from_utf8_lossy(&self.shown.lock().unwrap().bytes).into_owned()
+    }
+}
+
+#[cfg(unix)]
+fn drain(mut controller: std::fs::File) -> Drained {
+    use std::io::Read;
+    let drained = Drained::default();
+    let writer = drained.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0; 4096];
+        // Linux PTYs return EIO rather than EOF when the terminal end closes.
+        while let Ok(read @ 1..) = controller.read(&mut chunk) {
+            writer
+                .shown
+                .lock()
+                .unwrap()
+                .bytes
+                .extend_from_slice(&chunk[..read]);
+            writer.changed.notify_all();
+        }
+        writer.shown.lock().unwrap().closed = true;
+        writer.changed.notify_all();
+    });
+    drained
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watch_on_a_saved_login_exchanges_again_when_its_token_expires() {
+    let (server, dir) = fixture().await;
+    let _settings = seeded_login(dir.path(), &server, false);
+    // The first organization token is rejected on the second read; a new exchange follows.
+    organization_exchange(&server, LOGIN_ACCESS, ORG, "org-token-1", 1).await;
+    organization_exchange(&server, LOGIN_ACCESS, ORG, "org-token-2", 1).await;
+    let a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    route("GET", payments_path())
+        .and(header("authorization", "Bearer org-token-1"))
+        .respond_with(in_order(vec![
+            ok(json!({"items": [{"id": a, "status": "receiving"}]})),
+            ResponseTemplate::new(401).set_body_json(json!({"error": {"detail": "expired"}})),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    route("GET", payments_path())
+        .and(header("authorization", "Bearer org-token-2"))
+        .respond_with(ok(json!({"items": [{"id": a, "status": "completed"}]})))
+        .mount(&server)
+        .await;
+    let mut child = process_at(dir.path(), &server.uri())
+        .env_remove("VOLTAGE_API_KEY")
+        .args([
+            "payments",
+            "list",
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--account",
+            LOGIN_NAME,
+            "--watch",
+            "--interval",
+            "1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let events = tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader};
+        BufReader::new(stdout)
+            .lines()
+            .take(2)
+            .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+            .map(|event| {
+                format!(
+                    "{} {}",
+                    event["event"].as_str().unwrap(),
+                    event["data"]["status"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let events = tokio::time::timeout(Duration::from_secs(15), events)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(events, ["snapshot receiving", "updated completed"]);
+    interrupt(&child);
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_watch_that_ends_in_an_error_puts_the_screen_back_first() {
+    let (server, dir) = fixture().await;
+    route("GET", payments_path())
+        .respond_with(in_order(vec![
+            ok(json!({"items": []})),
+            ResponseTemplate::new(403).set_body_json(json!({"error": {"detail": "Forbidden"}})),
+        ]))
+        .mount(&server)
+        .await;
+    let args = [
+        "payments",
+        "list",
+        "--org",
+        ORG,
+        "--env",
+        ENV,
+        "--watch",
+        "--interval",
+        "1",
+    ];
+    let (controller, terminal) = open_pty();
+    let child = human_process_at(dir.path(), &server.uri())
+        .env("TERM", "xterm-256color")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(std::process::Stdio::from(terminal))
+        .spawn()
+        .unwrap();
+    let shown = drain(controller);
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let raw = shown.finish();
+    let left = raw.find("\u{1b}[?25h\u{1b}[?1049l").expect(&raw);
+    let error = raw.find("error:").expect(&raw);
+    assert!(left < error, "{raw:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watch_on_a_terminal_is_a_live_table_that_marks_changes() {
+    use std::process::Stdio;
+    let (server, dir) = fixture().await;
+    watched_payments(&server).await;
+    let (controller, terminal) = open_pty();
+    let child = human_process_at(dir.path(), &server.uri())
+        .env("TERM", "xterm-256color")
+        .env("LANG", "C.UTF-8")
+        .env_remove("LC_ALL")
+        .env_remove("LC_CTYPE")
+        .env("COLUMNS", "200")
+        .args([
+            "payments",
+            "list",
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--watch",
+            "--interval",
+            "1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::from(terminal))
+        .spawn()
+        .unwrap();
+    // Stop once three frames are drawn: the snapshot, B new and A changed, then a quiet one.
+    let shown = drain(controller);
+    let wait = shown.clone();
+    tokio::task::spawn_blocking(move || {
+        wait.until(Duration::from_secs(10), |text| {
+            text.matches("Watching payments").count() >= 3
+        })
+    })
+    .await
+    .unwrap();
+    interrupt(&child);
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let raw = shown.finish();
+    // The alternate screen is entered, then left with the cursor shown again.
+    let entered = raw.find("\u{1b}[?1049h\u{1b}[?25l").expect(&raw);
+    let left = raw.find("\u{1b}[?25h\u{1b}[?1049l").expect(&raw);
+    assert!(entered < left, "{raw:?}");
+    assert!(
+        raw[left..].contains("Stopped watching payments."),
+        "{raw:?}"
+    );
+    let shown = strip_styles(&raw);
+    assert!(
+        shown.contains("Watching payments · every 1s · Ctrl-C to stop"),
+        "{shown}"
+    );
+    // Each refresh is a frame. The snapshot marks nothing; the frame where B first appears
+    // marks B as new and A as changed; later frames, with nothing new, mark nothing.
+    let frames: Vec<&str> = shown.split("Watching payments").skip(1).collect();
+    assert!(!frames[0].contains('●'), "{}", frames[0]);
+    let changed = frames
+        .iter()
+        .position(|frame| frame.contains("bbbbbbbb"))
+        .expect(&shown);
+    assert!(changed > 0, "{shown}");
+    let frame = frames[changed];
+    assert!(
+        frame.contains("● bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("● aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+        "{frame}"
+    );
+    for later in &frames[changed + 1..] {
+        assert!(!later.contains('●'), "{later}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voltage_without_a_command_greets_on_a_terminal_and_fails_when_piped() {
+    let (server, dir) = fixture().await;
+    // The harness passes only global flags (`--config-dir`, `--api-url`), so no command.
+    let shown = fully_on_a_terminal(dir.path(), &server, &[]).await;
+    assert!(shown.contains("/_  /  |___/"), "{shown}");
+    assert!(
+        shown.contains("✓ Using the API key in VOLTAGE_API_KEY\r\n\r\nTry\r\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("› voltage wallets list\r\n"), "{shown}");
+    assert!(shown.contains("› voltage --help"), "{shown}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    // Off a terminal it stays a usage error.
+    let piped = Command::from_std(human_process_at(dir.path(), &server.uri()))
+        .assert()
+        .code(2);
+    assert!(stderr(&piped).contains("requires a subcommand"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_list_and_a_new_profile_name_the_next_command_on_a_terminal() {
+    let (server, dir) = fixture().await;
+    route("GET", wallets_path(ORG))
+        .respond_with(in_order(vec![
+            ok(json!({"items": []})),
+            ok(json!({"items": [{"id": WALLET, "name": "Treasury"}]})),
+        ]))
+        .mount(&server)
+        .await;
+    let list = ["wallets", "list", "--org", ORG];
+    let empty = fully_on_a_terminal(dir.path(), &server, &list).await;
+    let hint = empty
+        .find("› Create a wallet: voltage wallets create --help")
+        .expect(&empty);
+    // The hint follows the result.
+    assert!(empty.find("No results.").expect(&empty) < hint, "{empty}");
+    let listed = fully_on_a_terminal(dir.path(), &server, &list).await;
+    assert!(!listed.contains("Create a wallet"), "{listed}");
+    // Redirected stdout never gets a hint, even with stderr on a terminal.
+    let piped = on_a_terminal(
+        dir.path(),
+        &server,
+        &[&list[..], &["--output", "table"]].concat(),
+        &[],
+    )
+    .await;
+    assert!(
+        !strip_styles(&piped.shown).contains("Create a wallet"),
+        "{}",
+        piped.shown
+    );
+
+    let _settings = seeded_login(dir.path(), &server, false);
+    let create = |name: &'static str| {
+        [
+            "profiles",
+            "create",
+            name,
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--account",
+            LOGIN_NAME,
+        ]
+    };
+    let created = fully_on_a_terminal(dir.path(), &server, &create("stage")).await;
+    // After the result, and with the configuration directory the command used.
+    let use_it = format!(
+        "› Use it: voltage wallets list --profile stage --config-dir {}",
+        dir.path().display()
+    );
+    let hint = created.find(&use_it).expect(&created);
+    assert!(created.find("created").expect(&created) < hint, "{created}");
+    // `--json` and `--quiet` get no hint.
+    for flag in ["--json", "--quiet"] {
+        let args = [
+            &create(if flag == "--json" { "json" } else { "quiet" })[..],
+            &[flag],
+        ]
+        .concat();
+        let shown = fully_on_a_terminal(dir.path(), &server, &args).await;
+        assert!(!shown.contains("Use it"), "{flag}: {shown}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_greeting_that_cannot_read_its_scope_reports_the_error() {
+    let (server, dir) = fixture().await;
+    let (code, shown) =
+        fully_on_a_terminal_ending(dir.path(), &server, &["--profile", "missing"]).await;
+    assert_eq!(code, Some(2), "{shown}");
+    assert!(
+        shown.contains("error:") && shown.contains("missing"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Try"), "{shown}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_payment_on_a_terminal_ends_with_a_cross_before_the_error() {
+    let (server, dir) = fixture().await;
+    route("GET", payment_path())
+        .respond_with(ok(json!({"id": RESOURCE, "status": "failed"})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let args = [
+        "payments",
+        "get",
+        RESOURCE,
+        "--org",
+        ORG,
+        "--env",
+        ENV,
+        "--wait",
+        "completed",
+        "--color",
+        "never",
+        "--output",
+        "table",
+    ];
+    // `--quiet` hides the closing line; the error, which names the payment, remains.
+    let quiet = on_a_terminal(
+        dir.path(),
+        &server,
+        &[&args[..], &["--quiet"]].concat(),
+        &[],
+    )
+    .await;
+    assert_eq!(quiet.code, Some(1), "{}", quiet.shown);
+    assert!(!quiet.shown.contains("✗ Payment"), "{}", quiet.shown);
+    assert!(
+        quiet.shown.contains("error: Payment reached"),
+        "{}",
+        quiet.shown
+    );
+    let run = on_a_terminal(dir.path(), &server, &args, &[]).await;
+    assert_eq!(run.code, Some(1), "{}", run.shown);
+    // Without color, only the status line's own clearing codes remain.
+    let shown = run.shown.replace("\r\u{1b}[2K", "");
+    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    // The closing line reports a final status, so it gets no step line of its own.
+    assert!(!shown.contains("› failed"), "{shown}");
+    let failed = shown
+        .find(&format!("✗ Payment {RESOURCE} failed · 0s"))
+        .expect(&shown);
+    assert!(
+        shown[failed..].contains("error: Payment reached"),
+        "{shown}"
+    );
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quiet_login_on_a_terminal_still_shows_the_code_but_no_closing_line() {
+    let (server, dir) = fixture().await;
+    respond_once(
+        &server,
+        route("POST", "/oauth/device_authorization"),
+        ok(json!({
+            "device_code":"device-secret","user_code":"ABCD-EFGH",
+            "verification_uri":"https://app.voltage.cloud/cli/authorize","expires_in":60,"interval":5
+        })),
+    )
+    .await;
+    respond_once(
+        &server,
+        route("POST", "/oauth/token"),
+        ok(json!({
+            "access_token":"login-access-secret","refresh_token":"login-refresh-secret",
+            "token_type":"Bearer","expires_in":600
+        })),
+    )
+    .await;
+    respond_once(
+        &server,
+        route("GET", "/users/current"),
+        ok(json!({"id":RESOURCE,"email":LOGIN_EMAIL})),
+    )
+    .await;
+    let uri = server.uri();
+    let args = [
+        "login",
+        "--auth-url",
+        &uri,
+        "--no-browser",
+        "--account",
+        LOGIN_NAME,
+        "--credential-store",
+        "file",
+        "--quiet",
+    ];
+    let run = on_a_terminal(dir.path(), &server, &args, &[]).await;
+    assert_eq!(run.code, Some(0), "{}", run.shown);
+    let shown = strip_styles(&run.shown);
+    // The URL and code are needed to finish, so `--quiet` keeps them; the closing line goes.
+    assert!(shown.contains("› Confirm this code: ABCD-EFGH"), "{shown}");
+    assert!(!shown.contains("Logged in"), "{shown}");
+    assert!(!shown.contains("Waiting for approval"), "{shown}");
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_approval_on_a_terminal_links_the_url_and_counts_down() {
     let (server, dir) = fixture().await;
     respond_once(
         &server,
@@ -5465,9 +7419,34 @@ async fn device_approval_on_a_terminal_shows_how_long_it_has_waited() {
     ];
     let run = on_a_terminal(dir.path(), &server, &args, &[]).await;
     assert_eq!(run.code, Some(0), "{}", run.shown);
+    let shown = strip_styles(&run.shown);
+    // The link's text is the whole URL it opens.
+    let url = "https://app.voltage.cloud/cli/authorize";
+    let link = format!("\u{1b}]8;;{url}\u{1b}\\{url}\u{1b}]8;;\u{1b}\\");
+    assert!(shown.contains(&format!("› Open {link}\r\n")), "{shown:?}");
     assert!(
-        run.shown.contains("Waiting for device approval... 0s"),
-        "{}",
+        shown.contains("› Confirm this code: ABCD-EFGH\r\n"),
+        "{shown:?}"
+    );
+    assert!(run.shown.contains("\u{1b}[1mABCD-EFGH"), "{:?}", run.shown);
+    assert!(
+        shown.contains("Waiting for approval in your browser... 0s · expires in "),
+        "{shown}"
+    );
+    // The bolt and wordmark, in yellow and the brand color, lead the closing line.
+    let wordmark =
+        " /_  /  |___/\\___/_/\\__/\\_,_/\\_, /\\__/\r\n   //                       /___/\r\n\r\n";
+    assert!(
+        shown.contains(&format!(
+            "{wordmark}✓ Logged in as {LOGIN_EMAIL} (account: {LOGIN_NAME})"
+        )),
+        "{shown}"
+    );
+    assert!(
+        run.shown.contains(
+            "\u{1b}[1m\u{1b}[33m    __  \u{1b}[0m\u{1b}[1m\u{1b}[38;5;202m            ____\u{1b}[0m"
+        ),
+        "{:?}",
         run.shown
     );
     server.verify().await;
@@ -5486,6 +7465,7 @@ const EXAMPLE_INVOICE: &str = "lntbs10n1p4ft36app509h8j7cecenwaktcsrshu6cx4xscza
 fn placeholder(word: &str) -> &str {
     match word {
         "BOLT11_INVOICE" => EXAMPLE_INVOICE,
+        "PAYMENT_HASH" => "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "BITCOIN_ADDRESS" => "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
         id if id.ends_with("_ID") && id.chars().all(|c| c.is_ascii_uppercase() || c == '_') => {
             RESOURCE
@@ -5496,14 +7476,20 @@ fn placeholder(word: &str) -> &str {
 
 /// Request bodies for the files the documented and help `--data` examples name, just
 /// complete enough for local validation. A new `@FILE` in an example needs a body here.
-fn data_stubs() -> [(&'static str, Value); 8] {
+fn data_stubs() -> [(&'static str, Value); 11] {
     [
         (
             "payment.json",
             json!({"id": RESOURCE, "wallet_id": WALLET, "currency": "btc", "type": "bolt11",
                    "data": {"payment_request": EXAMPLE_INVOICE}}),
         ),
-        ("policies.json", json!({})),
+        (
+            "settle.json",
+            json!({"operation_id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"}),
+        ),
+        ("cancel.json", json!({"operation_id":RESOURCE})),
+        ("policies.json", json!({"max_active_hold_invoices":80})),
+        ("preference.json", json!({"enabled":false})),
         (
             "test-delivery.json",
             json!({"delivery_id": RESOURCE, "payload": {"type": "test",
@@ -6611,6 +8597,117 @@ async fn promotion_rejects_changed_payload_scope_and_unproven_check_state() {
     }
 }
 
+/// Count the requests the mock server saw with this method.
+async fn requests_with(server: &MockServer, method: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.method.as_str() == method)
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promotion_refuses_a_check_body_with_flow_preference() {
+    let (server, dir) = fixture().await;
+    let mut body = check_body();
+    body["flow_preference"] = json!("lightning");
+    respond_once(
+        &server,
+        route(
+            "POST",
+            format!("/organizations/{ORG}/environments/{ENV}/payments/check"),
+        ),
+        accepted(),
+    )
+    .await;
+    cli(dir.path(), &server)
+        .args(check_args())
+        .write_stdin(body.to_string())
+        .assert()
+        .success();
+    let saved = std::fs::read(dir.path().join(format!("requests/{RESOURCE}.json"))).unwrap();
+    let result = cli(dir.path(), &server)
+        .args(promote_args())
+        .write_stdin(body.to_string())
+        .assert()
+        .code(2);
+    assert!(stderr(&result).contains("flow_preference"));
+    assert_eq!(requests_with(&server, "GET").await, 0);
+    assert_eq!(requests_with(&server, "POST").await, 1);
+    assert_eq!(
+        std::fs::read(dir.path().join(format!("requests/{RESOURCE}.json"))).unwrap(),
+        saved
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_promotion_read_sends_no_payment() {
+    let responses = [
+        ResponseTemplate::new(404).set_body_json(json!({"error":"not_found"})),
+        ResponseTemplate::new(500).set_body_json(json!({"error":"unavailable"})),
+        ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(5)),
+    ];
+    for (index, response) in responses.into_iter().enumerate() {
+        let (server, dir) = fixture().await;
+        submit_check(&server, dir.path()).await;
+        let saved = std::fs::read(dir.path().join(format!("requests/{RESOURCE}.json"))).unwrap();
+        server
+            .register(
+                Mock::given(method("GET"))
+                    .and(path(payment_path()))
+                    .respond_with(response),
+            )
+            .await;
+        let mut command = cli(dir.path(), &server);
+        if index == 2 {
+            command.args(["--timeout", "1"]);
+        }
+        let result = command
+            .args(promote_args())
+            .write_stdin(check_body().to_string())
+            .assert()
+            .failure();
+        assert!(!stderr(&result).is_empty());
+        assert_eq!(requests_with(&server, "POST").await, 1, "case {index}");
+        assert_eq!(
+            std::fs::read(dir.path().join(format!("requests/{RESOURCE}.json"))).unwrap(),
+            saved,
+            "case {index}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_journal_rewrite_sends_no_payment() {
+    use std::os::unix::fs::PermissionsExt;
+    let (server, dir) = fixture().await;
+    submit_check(&server, dir.path()).await;
+    let journal = dir.path().join("requests");
+    let saved = std::fs::read(journal.join(format!("{RESOURCE}.json"))).unwrap();
+    respond_once(
+        &server,
+        route("GET", payment_path()),
+        ok(json!({"id":RESOURCE,"status":"approved","direction":"send","check_only":true})),
+    )
+    .await;
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let result = cli(dir.path(), &server)
+        .args(promote_args())
+        .write_stdin(check_body().to_string())
+        .assert()
+        .failure();
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!stderr(&result).is_empty());
+    assert_eq!(requests_with(&server, "POST").await, 1);
+    assert_eq!(
+        std::fs::read(journal.join(format!("{RESOURCE}.json"))).unwrap(),
+        saved
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupted_promotions_cannot_reconcile_the_original_check_even_after_restart() {
     for check_only in [Some(true), None, Some(false)] {
@@ -6678,4 +8775,108 @@ async fn interrupted_create_cannot_reconcile_a_check_created_outside_the_local_j
     assert!(stderr(&result).contains("a write may have been submitted"));
     assert!(!stderr(&result).contains("reconciled by reading"));
     server.verify().await;
+}
+#[tokio::test]
+async fn hold_invoice_uses_hash_and_waits_for_the_invoice() {
+    let (server, dir) = fixture().await;
+    let hash = "ab".repeat(32);
+    let expected = json!({"id":RESOURCE, "wallet_id":WALLET, "payment_kind":"bolt11hold",
+        "payment_hash":hash, "amount":{"currency":"btc","amount":100_000}, "expiration":7200});
+    respond_once(
+        &server,
+        route("POST", payments_path()).and(body_json(expected)),
+        accepted(),
+    )
+    .await;
+    respond_once(
+        &server,
+        route("GET", payment_path()),
+        ok(json!({
+            "id": RESOURCE, "type":"bolt11hold","status":"receiving","direction":"receive",
+            "data":{"payment_request":EXAMPLE_INVOICE,"payment_hash":hash}
+        })),
+    )
+    .await;
+    let result = cli(dir.path(), &server)
+        .args([
+            "payments",
+            "receive",
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--wallet",
+            WALLET,
+            "--id",
+            RESOURCE,
+            "--currency",
+            "btc",
+            "--kind",
+            "bolt11hold",
+            "--payment-hash",
+            &hash,
+            "--amount",
+            "100",
+            "--unit",
+            "sats",
+            "--expiration",
+            "7200",
+            "--wait",
+            "ready",
+        ])
+        .assert()
+        .success();
+    assert!(stdout(&result).contains(EXAMPLE_INVOICE));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn update_hold_limit_sets_and_resets_only_the_wallet_override() {
+    let (server, dir) = fixture().await;
+    let path = format!("/organizations/{ORG}/wallets/{WALLET}/policies");
+    for limit in [json!(80), json!(50_000), json!(u32::MAX), json!(null)] {
+        let body = json!({"max_active_hold_invoices":limit});
+        respond_once(
+            &server,
+            route("PATCH", path.clone()).and(body_json(body.clone())),
+            accepted(),
+        )
+        .await;
+        cli(dir.path(), &server)
+            .args([
+                "wallets", "policies", "update", WALLET, "--org", ORG, "--data", "-",
+            ])
+            .write_stdin(body.to_string())
+            .assert()
+            .success();
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn hold_actions_preview_without_sending_or_printing_payloads() {
+    let (server, dir) = fixture().await;
+    let args = [
+        "payments", "settle", RESOURCE, "--org", ORG, "--env", ENV, "--data", "-",
+    ];
+    let encrypted = "aa.bb.cc.private.dd";
+    let result = cli(dir.path(), &server)
+        .env_remove("VOLTAGE_EXECUTE")
+        .args(args)
+        .write_stdin(json!({"operation_id":RESOURCE,"payload":encrypted}).to_string())
+        .assert()
+        .code(6);
+    assert_eq!(
+        json_stdout(&result)["data"]["body"]["operation_id"],
+        RESOURCE
+    );
+    assert!(!stdout(&result).contains(encrypted));
+    let result = cli(dir.path(), &server)
+        .args(args)
+        .write_stdin(json!({"operation_id":RESOURCE,"preimage":"sensitive"}).to_string())
+        .assert()
+        .code(2);
+    assert!(!stdout(&result).contains("sensitive"));
+    assert!(!stderr(&result).contains("sensitive"));
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

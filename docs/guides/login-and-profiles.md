@@ -2,7 +2,7 @@
 
 ## Log in
 
-`voltage login` prints a verification URL and a code, opens the URL in your browser, and waits for your approval after your usual login and MFA. Use `--no-browser` on a remote machine and open the URL yourself. The saved login refreshes its tokens automatically; the refresh token rotates.
+`voltage login` prints a verification URL and a code, opens the URL in your browser, and waits for your approval after your usual login and MFA. On a terminal the URL is a clickable link (in terminals that support links) whose text is the whole URL, the code is bold, the wait counts down to when the CLI stops waiting for approval (the code's expiry, or 10 minutes at most), and a closing `✓ Logged in as EMAIL` line names who signed in, under the `voltage` wordmark, a yellow lightning bolt beside the name in Voltage orange (left out on a terminal narrower than 40 columns, and with `--quiet`). Use `--no-browser` on a remote machine and open the URL yourself. The saved login refreshes its tokens automatically; the refresh token rotates.
 
 ```sh
 voltage login                                   # saved under your email address
@@ -29,7 +29,7 @@ secret-manager-command | voltage auth import-key --stdin --account ci --org ORG_
 VOLTAGE_API_KEY=... voltage wallets list --org ORG_ID
 ```
 
-An imported key remembers the organization and environment it belongs to, and a command that selects a different one fails before any request is sent. `VOLTAGE_API_KEY` is used only when neither `--profile` nor `--account` is given. `organizations list` and `environments list` require a browser login.
+An imported key remembers the organization and environment it belongs to, and a command that selects a different one fails before any request is sent. `VOLTAGE_API_KEY` is used only when neither `--profile` nor `--account` is given. `organizations list|get` and `environments list|get` require a browser login.
 
 With several saved credentials, select one with `--account` or through a profile.
 
@@ -58,11 +58,24 @@ voltage payments receive --currency btc --kind bolt11 --amount 1000 --unit sats 
 
 The picker offers every wallet in the environment and shows a wallet's currency when its balances report one. A wallet with no balance yet shows no currency. For this example, pick a BTC wallet. Typing filters on the whole label, so `btc` matches wallets that show `BTC` and any wallet with `btc` in its name. A wallet on a USD line of credit needs a quote for every payment, so the API rejects the receive with `quote_required` unless you pass `--quote QUOTE_ID` from `voltage quotes create`.
 
+The same pickers browse your resources. `organizations get` and `environments get` show the organization or environment that the scope selects (`--org`, `--env`, or a profile), and a read of one wallet, such as `wallets get`, shows the wallet that `WALLET_ID` or `--wallet` names. When none is selected, a terminal picks it and shows it:
+
+```sh
+voltage organizations get                       # asks for the organization, then shows it
+voltage environments get --org ORG_ID           # asks for the environment
+voltage wallets get --profile prod              # asks for the wallet
+```
+
 An API key cannot list organizations or environments, so with a key the CLI offers only wallets; pass `--org` and `--env` or use a profile. Esc leaves the scope unchanged, and the command then reports what is missing. Ctrl-C exits with code 130. Picking a scope never sends a change: changes still need `--execute`. The CLI never asks when stdin or stderr is not a terminal, when stdout is piped without `--output table` (as in `voltage wallets list | jq`), or with `--no-input`, `--json`, or `--output json|ndjson`. In those cases, the command fails with the same error as before.
 
 ## Profiles
 
-A profile bundles an organization, an environment, and a credential, and ignores the scope variables above and `VOLTAGE_API_KEY`; flags still override its scope for one command.
+A profile bundles an organization, an environment, and a credential, and ignores the scope variables above and `VOLTAGE_API_KEY`; flags still override its scope for one command. Other tools, such as the `voltage-api` agent skill's helper, read the same variables and let them win, so each command names on stderr every variable it ignores, even with `--quiet`:
+
+```console
+$ VOLTAGE_WALLET_ID=WALLET_ID voltage wallets list --profile staging
+warning: VOLTAGE_WALLET_ID is set but ignored because --profile staging is selected
+```
 
 ```sh
 voltage profiles create staging --org ORG_ID --env ENV_ID --account work
@@ -79,6 +92,22 @@ voltage profiles delete staging
 voltage context --profile staging
 voltage context --json | jq -r '.data.organization_id.value'
 ```
+
+### Hand the scope to another tool
+
+`voltage context --format env` prints the effective organization, environment, and wallet as dotenv lines, named as the `voltage-api` agent skill's helper and the [environment variables](../reference/environment.md) read them. Redirect it into the helper's dotenv file, or pass it to `env`:
+
+```console
+$ voltage context --profile staging --format env
+VOLTAGE_ORGANIZATION_ID=ORG_ID
+VOLTAGE_ENVIRONMENT_ID=ENV_ID
+VOLTAGE_WALLET_ID=WALLET_ID
+$ voltage context --profile staging --format env > scope.env
+```
+
+A value that is not set is left out rather than printed empty, because a tool can treat an empty variable as a value. More than one environment, as from repeated `--env`, fails with exit code 2 instead of choosing one. It cannot be combined with `--json`, `--output`, or `--output-file`; redirect stdout instead.
+
+It never prints a credential: like the rest of `voltage context`, it reads no saved secret. Give the other tool an API key some other way, and use a key for the printed organization and environment, or its requests go elsewhere or fail.
 
 ## Configuration directory
 

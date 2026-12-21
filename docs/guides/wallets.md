@@ -6,6 +6,10 @@ voltage wallets list --profile prod
 
 A wallet belongs to an organization and one environment. `--profile` (or `--org` and `--env`) selects them; see [log in and use profiles](login-and-profiles.md). Payment commands take the wallet with `--wallet WALLET_ID`, or `VOLTAGE_WALLET_ID` when no `--profile` is selected, and on a terminal they offer a picker when it is missing.
 
+Ordinary wallet lists return the complete array. Passing a paging, sorting,
+network or credit-line filter opts into cursor pages for a single organization.
+Use `--all` to follow all pages. Omit page filters with `--all-orgs`.
+
 ## List wallets in every organization
 
 ```sh
@@ -37,6 +41,10 @@ voltage wallets get WALLET_ID --profile prod
 voltage wallets ledger list WALLET_ID --profile prod --all
 voltage wallets payments summary WALLET_ID --profile prod
 ```
+
+On a terminal, `wallets get` first shows the wallet's name, each available balance, labelled `Available` (with a USD estimate for a BTC balance on mainnet, from the price service), and a sparkline of its completed payment volume over the last 14 days. That takes two extra reads, the BTC price on mainnet and the wallet's 100 newest completed payments (payment checks excluded), summed from each payment's amount in the wallet's currency. Each read has 5 seconds at most, and one that fails or is slow leaves its line out. The wallet's fields follow as usual, and redirected or `--json` output is unchanged.
+
+On a terminal, a read of one wallet without `WALLET_ID` or `--wallet`, such as `voltage wallets get --profile prod`, opens the [wallet picker](login-and-profiles.md#pick-the-scope-interactively) and shows the wallet you pick. A change, such as `wallets update` or `wallets delete`, always names its wallet and never offers a picker. Off a terminal, or with `--json` or `--no-input`, a read without a wallet fails as before and names both ways to pass it.
 
 The ledger lists every credit, hold, capture, and release on the wallet. `--all` follows every page; with `--output ndjson` each page is written as it arrives.
 

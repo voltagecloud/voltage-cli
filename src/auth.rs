@@ -7,15 +7,17 @@
 use crate::{
     Error, Result,
     api::{SessionChange, SubmissionState},
-    cli::{GlobalFlags, ImportKeyFlags, LoginFlags},
+    cli::{DiscoveryCommand, GlobalFlags, ImportKeyFlags, LoginFlags},
     config::{
         AUTH_URL, Account, AccountKind, Credential, CredentialProblem, CredentialStore,
-        InputSource, LOCK_TIMEOUT, Login, Scope, ScopeSources, Settings, Source, name_in_use,
-        read_secret, shell_word, unreadable_name,
+        IgnoredVariable, InputSource, LOCK_TIMEOUT, Login, Precedence, Scope, ScopeSources,
+        Settings, Source, name_in_use, read_secret, shell_word, unreadable_name,
     },
     error::{CredentialRejection, CredentialSources, ErrorDetail, ResponseLimit},
     secret::Secret,
-    terminal::{self, Terminal},
+    style::{Line, Role},
+    terminal::Terminal,
+    wordmark,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -274,12 +276,15 @@ impl AuthService {
             if tokio::time::Instant::now() + Duration::from_secs(interval) >= deadline {
                 return Err(Error::timeout("Login expired; run voltage login again"));
             }
+            // Polling stops one interval before the deadline, so that is when the login ends.
+            let last_poll = deadline
+                .checked_sub(Duration::from_secs(interval))
+                .unwrap_or(deadline);
             self.terminal
-                .during(
-                    format!(
-                        "Waiting for device approval... {}",
-                        terminal::elapsed(started.elapsed())
-                    ),
+                .expiring(
+                    "Waiting for approval in your browser...",
+                    started,
+                    last_poll,
                     tokio::time::sleep(Duration::from_secs(interval)),
                 )
                 .await;
@@ -571,9 +576,19 @@ pub(crate) fn environment_key_sources(
     })
 }
 
-/// `VOLTAGE_API_KEY` is set, but a profile or account selection takes precedence over it.
-pub(crate) fn ignores_ambient_api_key(flags: &GlobalFlags) -> bool {
-    std::env::var_os("VOLTAGE_API_KEY").is_some() && ambient_api_key(flags).is_none()
+/// `VOLTAGE_API_KEY` when it is set but a profile or account selection takes precedence.
+pub(crate) fn ignored_api_key(flags: &GlobalFlags) -> Option<IgnoredVariable> {
+    if std::env::var_os("VOLTAGE_API_KEY").is_none() || ambient_api_key(flags).is_some() {
+        return None;
+    }
+    Some(IgnoredVariable {
+        name: "VOLTAGE_API_KEY",
+        precedence: if flags.profile.is_some() {
+            Precedence::Profile
+        } else {
+            Precedence::Flag("--account")
+        },
+    })
 }
 
 /// The credential a command would use, chosen without reading a saved secret.
@@ -689,10 +704,7 @@ pub async fn login(
     }
     let device = auth.device_authorization().await?;
     let verification = device.verification_url()?;
-    terminal.important(format!(
-        "Open {verification}\nConfirm this code: {}",
-        device.user_code
-    ));
+    show_device_code(terminal, verification, &device.user_code);
     if !flags.no_browser && webbrowser::open(verification).is_err() {
         terminal.important("Could not open a browser; open the URL above manually.");
     }
@@ -700,6 +712,9 @@ pub async fn login(
     let login = token.into_login(None, None)?;
     let session = Secret::new(login.refresh_token.expose().to_owned());
     let saved = save_login(settings, &auth, login, flags, global, submission).await;
+    if let Ok(outcome) = &saved {
+        show_logged_in(terminal, outcome);
+    }
     if saved.is_err() {
         // A local storage/discovery failure must not silently orphan a remote session.
         if auth.revoke(&session).await.is_err() {
@@ -710,6 +725,45 @@ pub async fn login(
     }
     submission.session_settled();
     saved
+}
+
+/// Where to approve the login and the code to confirm there. A terminal gets a clickable link
+/// and a bold code; redirected stderr keeps the plain sentences.
+fn show_device_code(terminal: Terminal, verification: &str, code: &str) {
+    if !terminal.decorates() {
+        terminal.important(format!("Open {verification}\nConfirm this code: {code}"));
+        return;
+    }
+    let step = terminal.glyphs().step;
+    terminal.important_line(
+        Line::default()
+            .paint(Role::Hint, step)
+            .text(" Open ")
+            .link(verification),
+    );
+    terminal.important_line(
+        Line::default()
+            .paint(Role::Hint, step)
+            .text(" Confirm this code: ")
+            .styled(Role::Emphasis, code),
+    );
+}
+
+/// On a terminal, a closing line that names who signed in.
+fn show_logged_in(terminal: Terminal, outcome: &LoginOutcome) {
+    if !terminal.decorates() {
+        return;
+    }
+    wordmark::show(terminal);
+    let who = outcome.email.as_deref().unwrap_or(&outcome.account);
+    let mut line = Line::default()
+        .paint(Role::Success, terminal.glyphs().done)
+        .text(" Logged in as ")
+        .styled(Role::Emphasis, who);
+    if who != outcome.account {
+        line = line.text(&format!(" (account: {})", outcome.account));
+    }
+    terminal.notice_line(line);
 }
 
 /// Discover the identity behind a fresh login and save it; a local failure revokes the
@@ -921,13 +975,20 @@ impl Resolver<'_> {
     }
 
     /// List organizations visible to the login, or environments in the selected organization.
-    pub async fn discover(self, scope: &Scope, what: Discovery) -> Result<Value> {
+    /// `command` names the subcommand in the error for an API key.
+    pub async fn discover(
+        self,
+        scope: &Scope,
+        what: Discovery,
+        command: DiscoveryCommand,
+    ) -> Result<Value> {
         // An API key cannot list organizations or environments; say which key was used.
         let requires_login = || {
-            let command = match what {
-                Discovery::Organizations => "organizations list",
-                Discovery::Environments => "environments list",
+            let noun = match what {
+                Discovery::Organizations => "organizations",
+                Discovery::Environments => "environments",
             };
+            let command = format!("{noun} {}", command.as_str());
             if ambient_api_key(self.flags).is_some() {
                 return Error::auth(format!(
                     "{command} needs a browser login, but this command used VOLTAGE_API_KEY from the environment"

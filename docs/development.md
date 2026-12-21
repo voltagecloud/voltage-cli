@@ -133,7 +133,7 @@ build when they disagree. `docs/commands.md` is generated; regenerate it with
   API-key runs, the optional `VOLTAGE_API_KEY`, `VOLTAGE_ORGANIZATION_ID`,
   `VOLTAGE_ENVIRONMENT_ID`, and `VOLTAGE_WALLET_ID` from the repository's private `.env`
   (copy `.env.example`, fill it in, `chmod 600 .env`) without evaluating it as shell code,
-  keeps CLI state under `.work/staging/cli`, and refuses `--config-dir`, `--api-url`, and
+  keeps CLI state under `.work/staging/cli` through `VOLTAGE_CONFIG_DIR`, and refuses `--config-dir`, `--api-url`, and
   `--auth-url` so a staging command cannot target another deployment. A leading `--build`
   works as it does for `voltage-local`, but checks `.env` before it builds when a command
   follows; `--build` alone needs no `.env`. Browser login and
@@ -202,6 +202,20 @@ The wrapper keeps staging state apart from `~/.config/voltage`, passes the endpo
 command line. A profile ignores `VOLTAGE_WALLET_ID` and the other ambient variables, so pass
 `--wallet` explicitly. Confirm a wallet's reported network is a test network before creating
 a payment. Browser login needs the device-login release deployed on the staging auth service.
+
+### Try a pull request on staging
+
+To check a pull request's change by hand, check out its branch, with `.env` filled in as in
+step 1 above, and paste this from the repository root:
+
+```sh
+alias voltage="$PWD/scripts/voltage-staging"
+voltage --build
+voltage login --account me --credential-store file
+```
+
+Then run the commands in the pull request's **Try it on staging** section; they assume this
+setup. After pulling new commits, run `voltage --build` again.
 
 ## Staging acceptance
 
