@@ -9238,6 +9238,8 @@ async fn a_retained_settlement_that_could_not_have_been_sealed_is_never_sent() {
     let record: Value = serde_json::from_str(&good).unwrap();
     let payload = record["payload"].as_str().unwrap();
     let parts: Vec<&str> = payload.split('.').collect();
+    // The ciphertext length this CLI's claims serialize to: A256GCM keeps the plaintext length.
+    let sealed = jose_rs::base64url::decode(parts[3]).unwrap().len();
     let encode = |bytes: &[u8]| jose_rs::base64url::encode(bytes);
     let replaced = |index: usize, bytes: &[u8]| {
         let mut parts = parts.clone();
@@ -9260,8 +9262,20 @@ async fn a_retained_settlement_that_could_not_have_been_sealed_is_never_sent() {
         replaced(1, &[0; 383]),
         replaced(2, &[0; 16]),
         replaced(3, b""),
+        replaced(3, &[0]),
+        replaced(3, &vec![0; sealed - 1]),
+        replaced(3, &vec![0; sealed + 1]),
         replaced(4, &[0; 15]),
     ];
+    let journal = |dir: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir.join("requests"))
+            .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let journaled = journal(dir.path());
+    assert!(!journaled.is_empty(), "the failed first attempt was journaled");
     for payload in malformed {
         let mut bad = record.clone();
         bad["payload"] = json!(payload);
@@ -9274,6 +9288,7 @@ async fn a_retained_settlement_that_could_not_have_been_sealed_is_never_sent() {
         );
         assert_eq!(std::fs::read_to_string(&record_path).unwrap(), bad);
         assert_eq!(posted(&server, "/settle").await.len(), 1, "{payload}");
+        assert_eq!(journal(dir.path()), journaled, "no journal for {payload}");
     }
     std::fs::write(&record_path, &good).unwrap();
     let retried = settle(dir.path(), &server, &file, true).success();
