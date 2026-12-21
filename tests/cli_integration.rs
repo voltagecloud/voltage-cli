@@ -9275,7 +9275,10 @@ async fn a_retained_settlement_that_could_not_have_been_sealed_is_never_sent() {
         names
     };
     let journaled = journal(dir.path());
-    assert!(!journaled.is_empty(), "the failed first attempt was journaled");
+    assert!(
+        !journaled.is_empty(),
+        "the failed first attempt was journaled"
+    );
     for payload in malformed {
         let mut bad = record.clone();
         bad["payload"] = json!(payload);
