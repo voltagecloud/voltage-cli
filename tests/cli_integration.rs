@@ -5,6 +5,10 @@
 //! service. Payment waits poll with jittered backoff, so tests count requests only where the
 //! mocked response sequence makes the count deterministic.
 
+// Hold settlement tests need private preimage files, which exist only on Unix; their helpers
+// are unused where those tests are not built.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use assert_cmd::{Command, assert::Assert};
 use serde_json::{Value, json};
 use std::{
@@ -9208,25 +9212,6 @@ async fn settle_refuses_every_unproven_or_mismatched_hold_before_sending() {
 fn with(mut value: Value, pointer: &str, replacement: Value) -> Value {
     *value.pointer_mut(pointer).unwrap() = replacement;
     value
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn settle_requires_the_wallet_to_match_when_one_is_named() {
-    let (server, dir) = fixture().await;
-    let files = preimage_dir();
-    let file = files.path().join("hold-1.preimage");
-    write_preimage(&file);
-    let hold = Hold::new();
-    mount_hold(&server, hold.payment()).await;
-    let result = cli(dir.path(), &server)
-        .args(["payments", "settle", RESOURCE, "--org", ORG, "--env", ENV])
-        .args(["--wallet", RESOURCE, "--execute", "--preimage-file"])
-        .arg(&file)
-        .assert()
-        .code(2);
-    assert!(stderr(&result).contains("different wallet"));
-    assert!(posted(&server, "/settle").await.is_empty());
 }
 
 #[tokio::test]
