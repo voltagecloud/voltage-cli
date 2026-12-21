@@ -685,7 +685,7 @@ mod tests {
             let creator = scope.spawn(|| {
                 faults::pause_directory_flush(reached, resumed);
                 faults::fail_directory_after_publishing(Some(record.clone()));
-                body(dir.path(), &binding(), &found, &preimage)
+                body(dir.path(), &binding(), &found, &preimage, NOW)
             });
             // Let the creator's earlier flushes pass; stop it at the one after the link.
             loop {
@@ -696,7 +696,7 @@ mod tests {
                 resume.send(()).unwrap();
             }
             // Another caller finds the record, confirms it, and gets the retained request.
-            let other = body(dir.path(), &binding(), &found, &preimage);
+            let other = body(dir.path(), &binding(), &found, &preimage, NOW);
             resume.send(()).unwrap();
             (creator.join().unwrap(), other.unwrap())
         });
@@ -706,7 +706,7 @@ mod tests {
         let kept: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
         assert_eq!(json!({"id": kept["id"], "payload": kept["payload"]}), other);
         assert_eq!(
-            body(dir.path(), &binding(), &found, &preimage).unwrap(),
+            body(dir.path(), &binding(), &found, &preimage, NOW).unwrap(),
             other
         );
     }
