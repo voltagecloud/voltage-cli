@@ -1241,9 +1241,14 @@ fn check_invoice_flags(invocation: &ApiInvocation, request: &Request) -> Result<
             "--qr and --copy are only available for payments receive and payments get",
         ));
     }
-    if receive_alias && request.receive_kind() != Some(ReceiveKind::Bolt11) {
+    if receive_alias
+        && !matches!(
+            request.receive_kind(),
+            Some(ReceiveKind::Bolt11 | ReceiveKind::Bolt11Hold)
+        )
+    {
         return Err(Error::usage(
-            "--qr and --copy require a BOLT11 receive (--kind bolt11)",
+            "--qr and --copy require a BOLT11 receive (--kind bolt11 or bolt11hold)",
         ));
     }
     Ok(())
@@ -2604,7 +2609,7 @@ mod tests {
         let request = Request::build(&onchain, &scope(), None).unwrap();
         assert_eq!(
             check_invoice_flags(&onchain, &request).unwrap_err().message,
-            "--qr and --copy require a BOLT11 receive (--kind bolt11)"
+            "--qr and --copy require a BOLT11 receive (--kind bolt11 or bolt11hold)"
         );
         let create = invocation(&["payments", "create", "--data", "-", "--qr"]);
         let error = check_invoice_flags(&create, &list_request(&["payments", "list"])).unwrap_err();
