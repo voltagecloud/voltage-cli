@@ -25,6 +25,12 @@ mod progress;
 mod qr;
 pub mod registry;
 pub mod secret;
+// The settle command that calls this arrives in the next change.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by `payments settle` in the next change")
+)]
+mod settlement;
 mod startup;
 mod style;
 mod terminal;
@@ -33,9 +39,6 @@ mod wallet_currency;
 mod wallet_shortlist;
 mod watch;
 mod wordmark;
-
-// The hold settlement envelope, added in the next change, is built with this crate.
-use jose_rs as _;
 
 pub(crate) use error::{Error, Result};
 pub use startup::run;
