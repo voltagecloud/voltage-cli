@@ -8600,6 +8600,9 @@ async fn update_hold_limit_sets_and_resets_only_the_wallet_override() {
     server.verify().await;
 }
 
+/// The organization and environment flags most payment tests pass.
+const SCOPE: [&str; 4] = ["--org", ORG, "--env", ENV];
+
 /// A private directory for preimage files, which the CLI only trusts when it is closed to
 /// other users' writes.
 #[cfg(unix)]
@@ -8949,15 +8952,12 @@ async fn payment_wait_reports_acceptance_or_the_actual_terminal_status() {
                 "payments",
                 "get",
                 RESOURCE,
-                "--org",
-                ORG,
-                "--env",
-                ENV,
                 "--wait",
                 target,
                 "--timeout",
                 "5",
             ])
+            .args(SCOPE)
             .assert();
         if matches!(last, "failed" | "expired") {
             let error = result.failure();
@@ -8994,22 +8994,18 @@ async fn settle_previews_offline_and_never_shows_the_payload_or_preimage() {
             "payments",
             "settle",
             RESOURCE,
-            "--org",
-            ORG,
-            "--env",
-            ENV,
             "--accepted-delivery",
             RESOURCE,
         ])
+        .args(SCOPE)
         .arg("--preimage-file")
         .arg(&file)
         .assert()
         .code(2);
     assert!(stderr(&legacy).contains("--accepted-delivery"));
     cli(dir.path(), &server)
-        .args([
-            "payments", "settle", RESOURCE, "--org", ORG, "--env", ENV, "--data", "-",
-        ])
+        .args(["payments", "settle", RESOURCE, "--data", "-"])
+        .args(SCOPE)
         .assert()
         .code(2);
     assert!(server.received_requests().await.unwrap().is_empty());
