@@ -4,6 +4,7 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 ## Unreleased
 
+- Security: update `serde_json` to 1.0.157 and `url` to 2.5.9, which fix RUSTSEC-2026-0592 (stack overflow on nested `blob:` URLs, reachable through `--origin`), RUSTSEC-2026-0650 (stack overflow parsing hostile JSON), and RUSTSEC-2026-0649 and RUSTSEC-2026-0659 (not reachable in this CLI).
 - Set a wallet's hold limit above 100 with `wallets policies update`. Any positive 32-bit unsigned integer is valid. Send null to restore the 1,000-invoice default.
 
 - Check hold expiry (1–7200 seconds) and wallet capacity before submitting. Use `payments hold-settings get` and `set` to manage wallet and credit line preferences on supported deployments.
