@@ -4,7 +4,7 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 ## Unreleased
 
-- Bound wallet pagination per organization and reject malformed cursors and Solana mints with an invalid decoded size.
+- Bound wallet pagination per organization and reject malformed cursors and Solana mints that decode to all zeros or have an invalid decoded size.
 
 - Follow wallet cursor pages for wallet pickers and `wallets list --all-orgs --all`.
 

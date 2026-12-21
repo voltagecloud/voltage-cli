@@ -209,7 +209,7 @@ pub fn stablecoin_deployment(value: &str) -> Option<(&str, usize)> {
     (valid_contract && decimals <= 9).then_some((*asset, decimals))
 }
 
-/// Decode a bounded Base58 mint into exactly 32 bytes, including leading zeroes.
+/// Decode a nonzero Base58 mint into exactly 32 bytes, including leading zeroes.
 fn solana_mint(text: &str) -> Option<[u8; 32]> {
     if !(32..=44).contains(&text.len()) {
         return None;
@@ -229,10 +229,7 @@ fn solana_mint(text: &str) -> Option<[u8; 32]> {
         }
     }
     let leading = text.bytes().take_while(|&byte| byte == b'1').count();
-    let significant = decoded
-        .iter()
-        .position(|&byte| byte != 0)
-        .map_or(0, |i| 32 - i);
+    let significant = 32 - decoded.iter().position(|&byte| byte != 0)?;
     (leading + significant == 32).then_some(decoded)
 }
 
@@ -476,6 +473,7 @@ mod tests {
     fn solana_mints_require_exactly_32_decoded_bytes() {
         for mint in [
             "1".repeat(31),
+            "1".repeat(32),
             "1".repeat(33),
             "1".repeat(45),
             "0".repeat(32),
@@ -488,7 +486,6 @@ mod tests {
                 None
             );
         }
-        assert_eq!(solana_mint(&"1".repeat(32)), Some([0; 32]));
         let mut one = [0; 32];
         one[31] = 1;
         assert_eq!(solana_mint(&format!("{}2", "1".repeat(31))), Some(one));

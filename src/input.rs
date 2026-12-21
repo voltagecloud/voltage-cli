@@ -1107,6 +1107,8 @@ mod tests {
         let mut bad = args;
         bad[11] = "usdc:invalid";
         assert!(build(&bad).is_err());
+        bad[11] = "usdc:solana_devnet:11111111111111111111111111111111:6";
+        assert!(build(&bad).is_err());
     }
 
     #[test]

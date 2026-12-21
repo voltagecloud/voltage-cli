@@ -4222,6 +4222,7 @@ async fn stablecoin_get_qr_reaches_ready_without_waiting_for_credit() {
         json!("usd"),
         json!("usdc:ethereum_sepolia:bad:6"),
         json!(format!("usdc:solana_devnet:{}:6", "z".repeat(44))),
+        json!(format!("usdc:solana_devnet:{}:6", "1".repeat(32))),
     ] {
         let (server, dir) = fixture().await;
         respond_once(
@@ -4234,13 +4235,14 @@ async fn stablecoin_get_qr_reaches_ready_without_waiting_for_credit() {
         .await;
         let result = cli(dir.path(), &server)
             .args([
-                "payments", "get", RESOURCE, "--org", ORG, "--env", ENV, "--qr",
+                "payments", "get", RESOURCE, "--org", ORG, "--env", ENV, "--qr", "--copy",
             ])
             .assert()
             .success();
         assert_eq!(json_stdout(&result)["outcome"], "ready");
         assert!(!stderr(&result).contains("Scan to pay:"));
-        assert!(stderr(&result).contains("suppressed"));
+        assert!(stderr(&result).contains("QR and clipboard suppressed"));
+        assert!(!stderr(&result).contains("copied to the clipboard"));
     }
 }
 
