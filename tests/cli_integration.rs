@@ -8610,6 +8610,31 @@ fn preimage_dir() -> tempfile::TempDir {
     dir
 }
 
+/// `payments receive` for 1,000 sats with the flags every hold test shares, plus `extra`.
+#[cfg(unix)]
+fn hold_receive(dir: &Path, server: &MockServer, extra: &[&str]) -> Command {
+    let mut command = cli(dir, server);
+    command
+        .args([
+            "payments",
+            "receive",
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--wallet",
+            WALLET,
+            "--currency",
+            "btc",
+            "--amount",
+            "1000",
+            "--unit",
+            "sats",
+        ])
+        .args(extra);
+    command
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn generate_preimage_previews_then_writes_a_private_file_and_shows_only_its_hash() {
@@ -8696,31 +8721,10 @@ async fn a_hold_receive_sends_only_the_hash_of_the_preimage_file() {
     let hash = hex::encode(Sha256::digest(hex::decode(&preimage).unwrap()));
     let expected = json!({"id":RESOURCE, "wallet_id":WALLET, "payment_kind":"bolt11hold",
         "payment_hash":hash, "amount":{"currency":"btc","amount":1_000_000}});
-    let args = [
-        "payments",
-        "receive",
-        "--org",
-        ORG,
-        "--env",
-        ENV,
-        "--wallet",
-        WALLET,
-        "--id",
-        RESOURCE,
-        "--currency",
-        "btc",
-        "--kind",
-        "bolt11hold",
-        "--amount",
-        "1000",
-        "--unit",
-        "sats",
-    ];
-    let preview = cli(dir.path(), &server)
-        .env_remove("VOLTAGE_EXECUTE")
-        .args(args)
-        .arg("--preimage-file")
+    let args = ["--id", RESOURCE, "--kind", "bolt11hold", "--preimage-file"];
+    let preview = hold_receive(dir.path(), &server, &args)
         .arg(&path)
+        .env_remove("VOLTAGE_EXECUTE")
         .assert()
         .code(6);
     assert_eq!(json_stdout(&preview)["data"]["body"]["payment_hash"], hash);
@@ -8732,9 +8736,7 @@ async fn a_hold_receive_sends_only_the_hash_of_the_preimage_file() {
         accepted(),
     )
     .await;
-    let sent = cli(dir.path(), &server)
-        .args(args)
-        .arg("--preimage-file")
+    let sent = hold_receive(dir.path(), &server, &args)
         .arg(&path)
         .arg("--execute")
         .assert()
@@ -8761,28 +8763,8 @@ async fn a_hold_receive_rejects_a_bad_preimage_file_before_any_request() {
     let good = files.path().join("good.preimage");
     write_preimage(&good);
     let receive = |file: &Path, extra: &[&str]| {
-        let mut command = cli(dir.path(), &server);
-        command
-            .args([
-                "payments",
-                "receive",
-                "--org",
-                ORG,
-                "--env",
-                ENV,
-                "--wallet",
-                WALLET,
-                "--currency",
-                "btc",
-                "--amount",
-                "1000",
-                "--unit",
-                "sats",
-                "--execute",
-                "--preimage-file",
-            ])
-            .arg(file)
-            .args(extra);
+        let mut command = hold_receive(dir.path(), &server, extra);
+        command.args(["--execute", "--preimage-file"]).arg(file);
         command.assert()
     };
     for file in [&open, &bad, &files.path().join("absent")] {
@@ -8809,31 +8791,12 @@ async fn a_preimage_file_backs_one_invoice_and_a_retry_of_that_invoice_is_allowe
         .register(route("POST", payments_path()).respond_with(accepted()))
         .await;
     let receive = |id: &str| {
-        let mut command = cli(dir.path(), &server);
-        command
-            .args([
-                "payments",
-                "receive",
-                "--org",
-                ORG,
-                "--env",
-                ENV,
-                "--wallet",
-                WALLET,
-                "--currency",
-                "btc",
-                "--kind",
-                "bolt11hold",
-                "--amount",
-                "1000",
-                "--unit",
-                "sats",
-                "--execute",
-                "--id",
-                id,
-                "--preimage-file",
-            ])
-            .arg(&path);
+        let mut command = hold_receive(
+            dir.path(),
+            &server,
+            &["--kind", "bolt11hold", "--execute", "--id", id],
+        );
+        command.arg("--preimage-file").arg(&path);
         command.assert()
     };
     receive(RESOURCE).success();
@@ -9332,31 +9295,12 @@ async fn a_hold_hash_reservation_that_cannot_be_flushed_blocks_the_request() {
         .register(route("POST", payments_path()).respond_with(accepted()))
         .await;
     let receive = || {
-        let mut command = cli(dir.path(), &server);
-        command
-            .args([
-                "payments",
-                "receive",
-                "--org",
-                ORG,
-                "--env",
-                ENV,
-                "--wallet",
-                WALLET,
-                "--currency",
-                "btc",
-                "--kind",
-                "bolt11hold",
-                "--amount",
-                "1000",
-                "--unit",
-                "sats",
-                "--execute",
-                "--id",
-                RESOURCE,
-                "--preimage-file",
-            ])
-            .arg(&path);
+        let mut command = hold_receive(
+            dir.path(),
+            &server,
+            &["--kind", "bolt11hold", "--execute", "--id", RESOURCE],
+        );
+        command.arg("--preimage-file").arg(&path);
         command.assert()
     };
     // Writable and searchable but not openable: creating a file works, flushing the

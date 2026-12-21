@@ -6,6 +6,10 @@
 //! its directory entries, including every directory this module created, were flushed to
 //! disk. A flush failure is an error, also on a retry of an earlier attempt.
 //!
+//! A file that is already published is never removed because its directory flush failed:
+//! another caller may have found it and be about to flush and use it, and the next attempt
+//! can only confirm what is still there. The error says so, and `resync` confirms the file.
+//!
 //! This is only available where owner-only files and directory flushes can be guaranteed,
 //! which is Unix. Elsewhere every function refuses, so nothing is stored with weaker
 //! protection and no step is silently skipped.
@@ -51,7 +55,7 @@ fn failed(what: &str, path: &Path, error: impl std::fmt::Display) -> Error {
 
 fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(all(test, unix))]
-    faults::check(faults::Kind::Directory).map_err(|error| failed("directory", dir, error))?;
+    faults::check_directory(dir).map_err(|error| failed("directory", dir, error))?;
     require_private_files("Flushing a directory")?;
     File::open(dir)
         .and_then(|handle| handle.sync_all())
@@ -69,27 +73,29 @@ pub fn resync(path: &Path) -> Result<()> {
     sync_dir(parent_of(path))
 }
 
-/// Create or verify an owner-only directory, then flush it and its parent. That covers a
-/// directory an earlier attempt created whose entry never reached the disk.
+/// Create or verify an owner-only directory, then flush it and every directory above it.
+/// A retry cannot tell which directories an earlier attempt created, nor which flush failed,
+/// so each attempt flushes the whole chain up to the root: the entry of each directory lives
+/// in the one above. A directory above that cannot be read is skipped, because this process
+/// could not have created anything inside it.
 pub fn create_private_dir(path: &Path) -> Result<()> {
     require_private_files("A private directory")?;
-    let mut created = Vec::new();
-    let mut next = Some(path);
-    while let Some(dir) = next.filter(|dir| !dir.as_os_str().is_empty() && !dir.exists()) {
-        created.push(dir);
-        next = dir.parent();
-    }
     private_dir(path)?;
-    for dir in created.into_iter().chain([path]) {
-        sync_dir(dir)?;
-        sync_dir(parent_of(dir))?;
+    let real = fs::canonicalize(path)
+        .map_err(|error| Error::usage(format!("Cannot resolve {}: {error}", path.display())))?;
+    for (depth, dir) in real.ancestors().enumerate() {
+        match sync_dir(dir) {
+            Err(_) if depth > 0 && fs::read_dir(dir).is_err() => {}
+            result => result?,
+        }
     }
     Ok(())
 }
 
 /// Create `path` with owner-only permissions and exactly `bytes`, never replacing a file.
 /// Readers see the whole file or none: the content is flushed under a temporary name, linked
-/// into place, and the directory is flushed before this returns. On failure nothing stays.
+/// into place, and the directory is flushed before this returns. A failure before the file is
+/// linked leaves nothing; a failed directory flush keeps the published file for `resync`.
 pub fn create_new(path: &Path, bytes: &[u8]) -> Result<()> {
     require_private_files("A private file")?;
     let dir = parent_of(path);
@@ -106,16 +112,21 @@ pub fn create_new(path: &Path, bytes: &[u8]) -> Result<()> {
     })();
     let _ = fs::remove_file(&temp);
     staged?;
-    sync_dir(dir).inspect_err(|_| {
-        // Nothing has used the file yet, so leave no entry whose durability is unknown.
-        let _ = fs::remove_file(path);
+    // Keep the file when this fails: a concurrent caller may already have found it and
+    // flushed it, and removing it would pull the record out from under that caller.
+    sync_dir(dir).map_err(|error| {
+        error.with_hint("The file was created but is not confirmed on disk, and it was kept.")
     })
 }
 
 /// Failures that a test makes the flushes report.
 #[cfg(all(test, unix))]
 pub(crate) mod faults {
-    use std::cell::Cell;
+    use std::{
+        cell::{Cell, RefCell},
+        path::{Path, PathBuf},
+        sync::mpsc::{Receiver, Sender},
+    };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum Kind {
@@ -125,11 +136,38 @@ pub(crate) mod faults {
 
     thread_local! {
         static FAULT: Cell<Option<Kind>> = const { Cell::new(None) };
+        static FAIL_AT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static FAIL_WHEN_EXISTS: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static PAUSE: RefCell<Option<(Sender<()>, Receiver<()>)>> = const { RefCell::new(None) };
     }
 
     /// Fail every flush of `kind` in this thread until cleared with `None`.
     pub(crate) fn set(kind: Option<Kind>) {
         FAULT.with(|fault| fault.set(kind));
+    }
+
+    /// Fail only the flush of this one directory in this thread, until cleared with `None`.
+    pub(crate) fn fail_directory(dir: Option<PathBuf>) {
+        FAIL_AT.with(|fail| *fail.borrow_mut() = dir);
+    }
+
+    /// Fail directory flushes in this thread once `file` exists, so only the flush that
+    /// follows its publication fails. Clear with `None`.
+    pub(crate) fn fail_directory_after_publishing(file: Option<PathBuf>) {
+        FAIL_WHEN_EXISTS.with(|when| *when.borrow_mut() = file);
+    }
+
+    /// Before each directory flush in this thread, tell `reached` and wait for `resume`. The
+    /// flush then fails or succeeds as the other faults say, so a test can run another caller
+    /// in the gap between publishing a file and the flush of its directory.
+    pub(crate) fn pause_directory_flush(reached: Sender<()>, resume: Receiver<()>) {
+        PAUSE.with(|pause| *pause.borrow_mut() = Some((reached, resume)));
+    }
+
+    /// The directories this thread tried to flush since the last call, in order.
+    pub(crate) fn take_synced() -> Vec<PathBuf> {
+        SYNCED.with(|synced| std::mem::take(&mut *synced.borrow_mut()))
     }
 
     pub(super) fn check(kind: Kind) -> std::io::Result<()> {
@@ -138,12 +176,28 @@ pub(crate) mod faults {
         }
         Ok(())
     }
+
+    pub(super) fn check_directory(dir: &Path) -> std::io::Result<()> {
+        SYNCED.with(|synced| synced.borrow_mut().push(dir.to_path_buf()));
+        PAUSE.with(|pause| {
+            if let Some((reached, resume)) = &*pause.borrow() {
+                let _ = reached.send(());
+                let _ = resume.recv();
+            }
+        });
+        let published =
+            FAIL_WHEN_EXISTS.with(|when| when.borrow().as_deref().is_some_and(Path::exists));
+        if published || FAIL_AT.with(|fail| fail.borrow().as_deref() == Some(dir)) {
+            return Err(std::io::Error::other("injected flush failure"));
+        }
+        check(Kind::Directory)
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::fs::PermissionsExt, path::PathBuf};
     use tempfile::TempDir;
 
     fn root() -> TempDir {
@@ -177,17 +231,59 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_flush_is_an_error_and_leaves_no_file_so_a_retry_succeeds() {
+    fn a_failed_file_flush_leaves_nothing_and_a_retry_succeeds() {
         let dir = root();
         let path = dir.path().join("record");
-        for kind in [faults::Kind::File, faults::Kind::Directory] {
-            faults::set(Some(kind));
-            let error = create_new(&path, b"data").unwrap_err().to_string();
-            assert!(error.contains("Cannot flush"), "{error}");
-            assert!(listing(dir.path()).is_empty(), "{kind:?}");
-        }
+        faults::set(Some(faults::Kind::File));
+        let error = create_new(&path, b"data").unwrap_err().to_string();
+        assert!(error.contains("Cannot flush"), "{error}");
+        assert!(listing(dir.path()).is_empty());
         faults::set(None);
         create_new(&path, b"data").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+    }
+
+    #[test]
+    fn a_failed_directory_flush_keeps_the_whole_file_and_a_retry_confirms_it() {
+        let dir = root();
+        let path = dir.path().join("record");
+        faults::set(Some(faults::Kind::Directory));
+        let error = create_new(&path, b"data").unwrap_err();
+        assert!(error.to_string().contains("Cannot flush"), "{error}");
+        assert!(error.hint.as_deref().unwrap().contains("kept"));
+        // Published whole, with no temporary name, and never replaced by a second attempt.
+        assert_eq!(listing(dir.path()), ["record"]);
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+        assert!(create_new(&path, b"other").is_err());
+        assert!(resync(&path).is_err());
+        faults::set(None);
+        resync(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+    }
+
+    #[test]
+    fn a_caller_that_finds_a_file_before_the_creator_fails_to_flush_keeps_it() {
+        use std::sync::mpsc::channel;
+        let dir = root();
+        let path = dir.path().join("record");
+        let (reached, published) = channel();
+        let (resume, resumed) = channel();
+        let creator = std::thread::scope(|scope| {
+            let creator = scope.spawn(|| {
+                faults::pause_directory_flush(reached, resumed);
+                faults::set(Some(faults::Kind::Directory));
+                create_new(&path, b"data")
+            });
+            // The creator has linked the file and is about to flush its directory.
+            published.recv().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"data");
+            // Another caller recovers the file, flushes it, and goes on to use it.
+            resync(&path).unwrap();
+            resume.send(()).unwrap();
+            creator.join().unwrap()
+        });
+        assert!(creator.is_err());
+        assert_eq!(listing(dir.path()), ["record"]);
         assert_eq!(fs::read(&path).unwrap(), b"data");
     }
 
@@ -221,6 +317,34 @@ mod tests {
             fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn a_retry_flushes_every_ancestor_after_a_flush_high_in_the_tree_failed() {
+        let dir = root();
+        let top = fs::canonicalize(dir.path()).unwrap();
+        let nested = top.join("one/two/three");
+        // Creation succeeded in full, but the flush of the top directory failed.
+        faults::fail_directory(Some(top.clone()));
+        assert!(create_private_dir(&nested).is_err());
+        assert!(nested.is_dir());
+        faults::take_synced();
+        // On the retry every directory exists, yet the whole chain is flushed again.
+        assert!(create_private_dir(&nested).is_err());
+        let attempted = faults::take_synced();
+        for expected in [&nested, &top.join("one/two"), &top.join("one"), &top] {
+            assert!(
+                attempted.contains(expected),
+                "{expected:?} in {attempted:?}"
+            );
+        }
+        faults::fail_directory(None);
+        create_private_dir(&nested).unwrap();
+        let synced = faults::take_synced();
+        for expected in [&nested, &top.join("one/two"), &top.join("one"), &top] {
+            assert!(synced.contains(expected), "{expected:?} in {synced:?}");
+        }
+        assert_eq!(synced.last(), Some(&PathBuf::from("/")));
     }
 }
 
