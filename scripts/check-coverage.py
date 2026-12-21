@@ -30,6 +30,7 @@ AUTH_COMMANDS = [
     ('voltage profiles delete NAME', []),
     ('voltage completions SHELL', []),
     ('voltage feedback', []),
+    ('voltage payments generate-preimage', []),
 ]
 # Commands that use the coinprice service, with the routes they call.
 PRICE_COMMANDS = [

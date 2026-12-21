@@ -43,3 +43,7 @@ Known secret fields and the credentials the CLI presented are redacted from norm
 API text is stripped of terminal control, bidirectional formatting, and invisible characters (including tag characters that can carry hidden text) in tables, notices, and errors.
 
 Related: [payments](../guides/payments.md), [exit codes](../reference/exit-codes.md).
+
+## Hold preimages
+
+A hold invoice's preimage is a secret that releases the funds. `payments generate-preimage` draws it from the operating system's random source and writes it to a new owner-only file, in a directory that only you can write to, and never overwrites an existing path. Nothing else prints it. A receive reads the file only to send its SHA-256 hash, a preview never reads or shows the preimage, and errors never repeat file content. The CLI also remembers each hold payment hash in its private configuration directory and refuses to create a second invoice with the same hash, because a reused preimage exposes every invoice it backs.

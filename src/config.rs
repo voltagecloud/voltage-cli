@@ -1051,7 +1051,7 @@ pub fn read_private(path: &Path) -> Result<Zeroizing<String>> {
     read_bounded(file, MAX_PRIVATE_FILE_BYTES)
 }
 
-fn check_owner(meta: &fs::Metadata) -> Result<()> {
+pub(crate) fn check_owner(meta: &fs::Metadata) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

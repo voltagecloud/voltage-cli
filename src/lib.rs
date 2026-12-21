@@ -19,6 +19,7 @@ mod input;
 mod output;
 mod payment;
 mod pick;
+mod preimage;
 mod price;
 mod progress;
 mod qr;

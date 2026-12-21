@@ -60,24 +60,35 @@ entry. After reset that entry disappears.
 
 ### Create and resolve
 
-Supply a 64-hex `PAYMENT_HASH`. You can create the invoice
-before learning its preimage. If you originate the secret, generate a fresh random
-32-byte preimage in a trusted server process, retain it privately and hash the
-raw bytes with SHA-256. Pass only the hash to the CLI. Persist the payment UUID
-with your transaction. Hosted Checkout does not support hold invoices.
+Hold invoices need a secret that only you know. Create it first with
+`payments generate-preimage`. The command works offline, needs no account, and
+draws 32 bytes from the operating system's random source. `--output-file` names
+the new file. The file is readable only by you, is never overwritten, and holds
+the bytes as 64 hex digits. The command prints only the SHA-256 hash, so the
+preimage never reaches your terminal, logs or JSON output. Without `--execute`
+it only previews the path.
 
 ```sh
-voltage payments receive --profile staging --wallet WALLET_ID --id PAYMENT_ID \
-  --currency btc --kind bolt11hold --payment-hash PAYMENT_HASH \
-  --amount 100 --unit sats --expiration 7200 --wait ready --execute
+voltage payments generate-preimage --output-file hold-1.preimage --execute
+voltage payments receive --profile staging --wallet WALLET_ID --currency btc \
+  --kind bolt11hold --preimage-file hold-1.preimage \
+  --amount 1000 --unit sats --wait ready --execute
 voltage payments get PAYMENT_ID --profile staging --json
 ```
 
-The example requests 100 sats with a two-hour lifetime. On staging,
-`--expiration` accepts 1–7200 seconds from issuance and defaults to 600.
-A quote may shorten the lifetime. An HTLC deadline can trigger earlier
-cancellation. The clock does not restart on acceptance, and even two hours
-cannot guarantee a particular number of Bitcoin confirmations.
+Use one file per invoice and keep it in a directory that only you can write to.
+The CLI rejects a symlink, a file that other users can read, and a directory that
+group or others can write. It reads the file only to hash it: the request carries
+`payment_hash`, never the preimage. Never paste a raw preimage into a command
+argument. Without a file, `--payment-hash PAYMENT_HASH` accepts a hash that your
+own service computed. Persist the payment UUID with your transaction. Hosted
+Checkout does not support hold invoices.
+
+The example requests 1,000 sats. Add `--expiration 7200` for a two-hour
+lifetime. On staging, `--expiration` accepts 1–7200 seconds from issuance and
+defaults to 600. A quote may shorten the lifetime. An HTLC deadline can trigger
+earlier cancellation. The clock does not restart on acceptance, and even two
+hours cannot guarantee a particular number of Bitcoin confirmations.
 
 Use a fixed
 positive BTC or USD amount. USD credit lines require a matching, fresh quote
@@ -85,30 +96,36 @@ positive BTC or USD amount. USD credit lines require a matching, fresh quote
 `--description`. The policy check endpoint does not support holds.
 
 A ready invoice is available to share. The `receiving` status alone does not
-confirm a locked HTLC. If you operate a swap service, verify your settlement
-condition independently before releasing the other leg. Inspect the payment's `data.payment_request`,
-`data.payment_hash`, `data.expires_at` and `data.settlement_key`. Choose **one**
-authorized action. The CLI reads the complete request from a private file or
-stdin (`--data -`). Remove `--execute` for a local preview.
+confirm a locked HTLC: an open and an accepted hold both read `receiving`, and
+HTTP 202 only queues work. Do not settle until you have verified that the hold was
+accepted. If you operate a swap service, verify your settlement condition
+independently before releasing the other leg. Inspect the payment's
+`data.payment_request`, `data.payment_hash`, `data.expires_at` and
+`data.settlement_key`. Choose **one** authorized action. Remove `--execute` for a
+local preview.
 
 ```sh
 # Settle with an encrypted envelope
 voltage payments settle PAYMENT_ID --profile staging --data @settle.json --execute
-# Alternatively, cancel without a preimage
-voltage payments cancel PAYMENT_ID --profile staging --data @cancel.json --execute
+# Alternatively, cancel while the hold is open or accepted
+voltage payments cancel PAYMENT_ID --profile staging --execute
 ```
 
-For cancellation, supply `{"operation_id":"<new non-nil UUID>"}`. For settlement,
-include the same field and a `payload` string containing the compact JWE for that
-operation. Use the issued RSA-3072 key and the compact JWE v1 format with
-`RSA-OAEP-256` and `A256GCM`. See the `voltage-api` skill's server-side
-`sealHold` example for the protected header and bound claims. The application
-encrypts the preimage before calling the CLI. Keep
-preimages out of arguments, request files, output and logs.
+Cancellation sends no request body. Its path names the payment and nothing else.
+For settlement, `settle.json` holds `{"id":"<fresh non-nil UUID>","payload":"<compact JWE>"}`.
+The `id` is the operation ID, and the encrypted context carries the same value as
+`operation_id`. Use the issued RSA-3072 key and the compact JWE v1 format with
+`RSA-OAEP-256` and `A256GCM`. The application encrypts the preimage before
+calling the CLI. Keep preimages out of arguments, request files, output and logs.
 
 HTTP 202 queues the action. Read the payment again to confirm its final status.
 After a timeout, reconcile the original payment and operation IDs before taking
 any further action. Never retry with a new ID to resolve an uncertain result.
+For an ambiguous settlement, resend the same `id` and the same ciphertext.
+
+The settle and cancel request shapes follow the backend's pending contract
+change (the settlement `id` and a bodyless cancel). Check that the target
+deployment accepts them before you depend on them.
 
 ## Choose a wallet for an invoice
 

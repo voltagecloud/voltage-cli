@@ -89,7 +89,8 @@ fn needs(command: &Command) -> Needs {
             | LocalCommand::Convert(_)
             | LocalCommand::Feedback(_)
             | LocalCommand::Completions { .. },
-        ) => Needs::default(),
+        )
+        | Command::GeneratePreimage(_) => Needs::default(),
     }
 }
 

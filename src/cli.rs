@@ -32,6 +32,9 @@ use std::{
 use uuid::Uuid;
 
 /// Friendly payment commands beside `create_payment`'s generated command.
+/// The one `payments` subcommand that is not a registry operation.
+const GENERATE_PREIMAGE: [&str; 2] = ["payments", "generate-preimage"];
+
 const PAYMENT_ALIASES: [(&str, PaymentDirection); 2] = [
     ("send", PaymentDirection::Send),
     ("receive", PaymentDirection::Receive),
@@ -617,8 +620,11 @@ pub struct PaymentFlags {
     #[arg(long, value_enum)]
     pub kind: Option<ReceiveKind>,
     /// SHA-256 payment hash (64 hex digits) for bolt11hold. Never pass the preimage
-    #[arg(long)]
+    #[arg(long, conflicts_with = "preimage_file")]
     pub payment_hash: Option<String>,
+    /// Private file from `payments generate-preimage`; bolt11hold sends only its SHA-256 hash
+    #[arg(long, value_name = "PATH")]
+    pub preimage_file: Option<PathBuf>,
     /// Exact decimal amount, in --unit
     #[arg(long)]
     pub amount: Option<String>,
@@ -699,12 +705,20 @@ pub struct UpdateWebhookFlags {
     pub event: Vec<String>,
 }
 
+/// `payments generate-preimage`: the new file is the global `--output-file`.
+#[derive(Debug, Args)]
+pub struct GeneratePreimageFlags {
+    /// Write the file. Without it or VOLTAGE_EXECUTE=1, the command only describes what it would do
+    #[arg(long, help_heading = "Safety")]
+    pub execute: bool,
+}
+
 /// Body-building flags for the operations that offer them.
 #[derive(Debug)]
 pub enum FriendlyFlags {
     CreateWallet(WalletFlags),
     UpdateWallet(UpdateWalletFlags),
-    Payment(PaymentFlags),
+    Payment(Box<PaymentFlags>),
     Quote(QuoteFlags),
     CreateWebhook(WebhookFlags),
     UpdateWebhook(UpdateWebhookFlags),
@@ -790,6 +804,8 @@ impl ApiInvocation {
 pub enum Command {
     Local(LocalCommand),
     Api(Box<ApiInvocation>),
+    /// `payments generate-preimage`: offline, so it needs no account, scope, or network.
+    GeneratePreimage(GeneratePreimageFlags),
 }
 
 /// A fully parsed command line.
@@ -830,6 +846,7 @@ impl Invocation {
         let global = parse::<GlobalFlags>(leaf)?;
         let command = match LocalCommand::from_arg_matches(root) {
             Ok(local) => Command::Local(local),
+            Err(_) if path == GENERATE_PREIMAGE => Command::GeneratePreimage(parse(leaf)?),
             Err(error) if error.kind() == ErrorKind::InvalidSubcommand => {
                 let (operation, alias) =
                     resolve_operation(&path).ok_or_else(|| Error::usage("Unknown command"))?;
@@ -1039,7 +1056,7 @@ fn friendly_flags(id: OperationId, m: &ArgMatches) -> Result<Option<FriendlyFlag
     Ok(Some(match id {
         OperationId::CreateWallet => FriendlyFlags::CreateWallet(parse(m)?),
         OperationId::UpdateWallet => FriendlyFlags::UpdateWallet(parse(m)?),
-        OperationId::CreatePayment => FriendlyFlags::Payment(parse(m)?),
+        OperationId::CreatePayment => FriendlyFlags::Payment(Box::new(parse(m)?)),
         OperationId::RequestAQuote => FriendlyFlags::Quote(parse(m)?),
         OperationId::CreateWebhook => FriendlyFlags::CreateWebhook(parse(m)?),
         OperationId::UpdateWebhook => FriendlyFlags::UpdateWebhook(parse(m)?),
@@ -1127,6 +1144,9 @@ fn add_children(mut parent: ClapCommand, prefix: &[String]) -> ClapCommand {
         parent = parent.subcommand(cmd);
     }
     let create_payment = operation(OperationId::CreatePayment);
+    if prefix == [GENERATE_PREIMAGE[0]] {
+        parent = parent.subcommand(generate_preimage_command());
+    }
     if prefix == payment_alias_parent(create_payment) {
         for (name, _) in PAYMENT_ALIASES {
             parent = parent.subcommand(endpoint(
@@ -1137,6 +1157,15 @@ fn add_children(mut parent: ClapCommand, prefix: &[String]) -> ClapCommand {
         }
     }
     parent
+}
+
+fn generate_preimage_command() -> ClapCommand {
+    GeneratePreimageFlags::augment_args(ClapCommand::new(GENERATE_PREIMAGE[1]))
+        .about("Create a private 32-byte preimage file for a hold invoice (offline)")
+        .after_long_help(format!(
+            "Create the file before the invoice. It is the global --output-file PATH, a new file readable only by you, never overwritten; the command prints its SHA-256 hash and never the preimage. Keep one file per invoice and keep it secret until settlement. Needs no account or network.\n\nExamples:\n  # Preview, then create the file\n  voltage payments generate-preimage --output-file hold-1.preimage\n  voltage payments generate-preimage --output-file hold-1.preimage --execute\n\n{}",
+            learn_more(&GENERATE_PREIMAGE)
+        ))
 }
 
 /// The command for one operation: its positional target, documented filters, and options.
@@ -1306,7 +1335,7 @@ fn friendly_requirements(id: OperationId, command_name: &str) -> Option<&'static
             "Pass --wallet and exactly one of --invoice or --address; on-chain sends also need --amount. Without --currency, the wallet's currency is read. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit. --max-fee is in msats unless --fee-unit is set.",
         ),
         (OperationId::CreatePayment, "receive") => Some(
-            "Pass --wallet and --kind. A bolt11hold receive requires --amount and --payment-hash. Wallet, credit line and organization restrictions apply. Quotes may shorten the invoice lifetime. Without --currency, the wallet's currency is read, and --unit must be in it. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit.",
+            "Pass --wallet and --kind. A bolt11hold receive requires --amount and --preimage-file (or --payment-hash). Wallet, credit line and organization restrictions apply. Quotes may shorten the invoice lifetime. Without --currency, the wallet's currency is read, and --unit must be in it. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit.",
         ),
         (OperationId::CreateWallet, "create") => Some(
             "Select one environment with --env or --profile, then pass --name, --credit-line, --network, and --limit.",
@@ -1332,14 +1361,16 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
             "  # Create a 1,000 sat Lightning invoice and print it when it is ready
   voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --wait ready --execute
   # Show the invoice as a QR code and wait until it is paid
-  voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --qr --wait completed --execute"
+  voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --qr --wait completed --execute
+  # Create a hold invoice from a private preimage file; only its hash is sent
+  voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11hold --preimage-file hold-1.preimage --amount 1000 --unit sats --wait ready --execute"
         }
         (OperationId::SetHoldInvoicePreference, _) => "  # Send a preference file containing {\"enabled\":false} to opt out
   voltage payments hold-settings set WALLET_ID --scope wallet --profile staging --data @preference.json --execute",
-        (OperationId::SettlePayment, _) => "  # Submit an operation_id and encrypted compact JWE payload
+        (OperationId::SettlePayment, _) => "  # Submit a fresh id and an encrypted compact JWE payload
   voltage payments settle PAYMENT_ID --profile staging --data @settle.json --execute",
-        (OperationId::CancelPayment, _) => "  # Cancel a hold with a fresh operation_id
-  voltage payments cancel PAYMENT_ID --profile staging --data @cancel.json --execute",
+        (OperationId::CancelPayment, _) => "  # Cancel an open or accepted hold; no request body
+  voltage payments cancel PAYMENT_ID --profile staging --execute",
         (OperationId::CreatePayment, _) => {
             "  # Send a complete payment request body from a file
   voltage payments create --profile prod --data @payment.json --execute"
@@ -1606,7 +1637,7 @@ mod tests {
         full.extend_from_slice(args);
         match Invocation::try_parse_from(full).unwrap().command {
             Command::Api(api) => *api,
-            Command::Local(local) => panic!("expected an API command, got {local:?}"),
+            other => panic!("expected an API command, got {other:?}"),
         }
     }
 

@@ -690,9 +690,7 @@ async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
         let body = if op.id == OperationId::SetHoldInvoicePreference {
             json!({"enabled":false})
         } else if op.id == OperationId::SettlePayment {
-            json!({"operation_id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"})
-        } else if op.id == OperationId::CancelPayment {
-            json!({"operation_id":RESOURCE})
+            json!({"id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"})
         } else if op.id == OperationId::CreateWallet {
             json!({"id":RESOURCE,"environment_id":ENV,"line_of_credit_id":RESOURCE,"name":"wallet","network":"mutinynet","limit":0})
         } else {
@@ -7476,7 +7474,7 @@ fn placeholder(word: &str) -> &str {
 
 /// Request bodies for the files the documented and help `--data` examples name, just
 /// complete enough for local validation. A new `@FILE` in an example needs a body here.
-fn data_stubs() -> [(&'static str, Value); 11] {
+fn data_stubs() -> [(&'static str, Value); 10] {
     [
         (
             "payment.json",
@@ -7485,9 +7483,8 @@ fn data_stubs() -> [(&'static str, Value); 11] {
         ),
         (
             "settle.json",
-            json!({"operation_id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"}),
+            json!({"id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"}),
         ),
-        ("cancel.json", json!({"operation_id":RESOURCE})),
         ("policies.json", json!({"max_active_hold_invoices":80})),
         ("preference.json", json!({"enabled":false})),
         (
@@ -7547,6 +7544,11 @@ async fn assert_changes_describe_offline(examples: Vec<String>, minimum: usize) 
         .collect();
     assert!(changes.len() >= minimum, "{changes:?}");
     for example in &changes {
+        // A hold example names a preimage file, which exists only while it runs.
+        let preimage = dir.path().join("hold-1.preimage");
+        if example.contains("--preimage-file") {
+            write_preimage(&preimage);
+        }
         let args = example
             .split_whitespace()
             .skip(1)
@@ -7574,10 +7576,25 @@ async fn assert_changes_describe_offline(examples: Vec<String>, minimum: usize) 
         );
         let body: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(body["outcome"], "dry_run", "{example}");
+        let _ = std::fs::remove_file(&preimage);
     }
     // No `--output-file`, journal, or other file appears.
     assert_eq!(file_names(dir.path()), before);
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// A synthetic preimage file: 32 bytes of 0x01 as 64 hex digits, readable only by its owner.
+fn write_preimage(path: &Path) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap()
+        .write_all(format!("{}\n", "01".repeat(32)).as_bytes())
+        .unwrap();
 }
 
 /// The lines of the section of `help` under `heading`, up to the next blank line.
@@ -8546,20 +8563,255 @@ async fn hold_actions_preview_without_sending_or_printing_payloads() {
     let result = cli(dir.path(), &server)
         .env_remove("VOLTAGE_EXECUTE")
         .args(args)
-        .write_stdin(json!({"operation_id":RESOURCE,"payload":encrypted}).to_string())
+        .write_stdin(json!({"id":RESOURCE,"payload":encrypted}).to_string())
         .assert()
         .code(6);
-    assert_eq!(
-        json_stdout(&result)["data"]["body"]["operation_id"],
-        RESOURCE
-    );
+    assert_eq!(json_stdout(&result)["data"]["body"]["id"], RESOURCE);
     assert!(!stdout(&result).contains(encrypted));
     let result = cli(dir.path(), &server)
         .args(args)
-        .write_stdin(json!({"operation_id":RESOURCE,"preimage":"sensitive"}).to_string())
+        .write_stdin(json!({"id":RESOURCE,"preimage":"sensitive"}).to_string())
         .assert()
         .code(2);
     assert!(!stdout(&result).contains("sensitive"));
     assert!(!stderr(&result).contains("sensitive"));
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// A private directory for preimage files, which the CLI only trusts when it is closed to
+/// other users' writes.
+fn preimage_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn generate_preimage_previews_then_writes_a_private_file_and_shows_only_its_hash() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let path = files.path().join("hold-1.preimage");
+    let path_text = path.to_str().unwrap();
+    let args = ["payments", "generate-preimage", "--output-file", path_text];
+    let preview = cli(dir.path(), &server)
+        .env_remove("VOLTAGE_EXECUTE")
+        .args(args)
+        .assert()
+        .code(6);
+    assert_eq!(json_stdout(&preview)["outcome"], "dry_run");
+    assert!(!path.exists());
+    let created = cli(dir.path(), &server)
+        .args(args)
+        .arg("--execute")
+        .assert()
+        .success();
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let preimage = file.trim_end();
+    assert_eq!(preimage.len(), 64);
+    let hash = hex::encode(Sha256::digest(hex::decode(preimage).unwrap()));
+    let result = json_stdout(&created);
+    assert_eq!(result["data"]["payment_hash"], hash);
+    assert!(!stdout(&created).contains(preimage));
+    assert!(!stderr(&created).contains(preimage));
+    // A second run never overwrites the first file.
+    let again = cli(dir.path(), &server)
+        .args(args)
+        .arg("--execute")
+        .assert()
+        .code(2);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+    assert!(!stdout(&again).contains(preimage) && !stderr(&again).contains(preimage));
+    // Offline: no credential, scope, or request is involved.
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn generate_preimage_refuses_an_unsafe_path_without_writing() {
+    use std::os::unix::fs::PermissionsExt;
+    let (server, dir) = fixture().await;
+    let missing = cli(dir.path(), &server)
+        .args(["payments", "generate-preimage", "--execute"])
+        .assert()
+        .code(2);
+    assert!(stderr(&missing).contains("--output-file"));
+    let files = preimage_dir();
+    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let path = files.path().join("hold-1.preimage");
+    for execute in [false, true] {
+        let mut command = cli(dir.path(), &server);
+        command
+            .env_remove("VOLTAGE_EXECUTE")
+            .args(["payments", "generate-preimage", "--output-file"])
+            .arg(&path);
+        if execute {
+            command.arg("--execute");
+        }
+        command.assert().code(2);
+    }
+    assert!(!path.exists());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_hold_receive_sends_only_the_hash_of_the_preimage_file() {
+    use sha2::{Digest, Sha256};
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let path = files.path().join("hold-1.preimage");
+    write_preimage(&path);
+    let preimage = "01".repeat(32);
+    let hash = hex::encode(Sha256::digest(hex::decode(&preimage).unwrap()));
+    let expected = json!({"id":RESOURCE, "wallet_id":WALLET, "payment_kind":"bolt11hold",
+        "payment_hash":hash, "amount":{"currency":"btc","amount":1_000_000}});
+    let args = [
+        "payments",
+        "receive",
+        "--org",
+        ORG,
+        "--env",
+        ENV,
+        "--wallet",
+        WALLET,
+        "--id",
+        RESOURCE,
+        "--currency",
+        "btc",
+        "--kind",
+        "bolt11hold",
+        "--amount",
+        "1000",
+        "--unit",
+        "sats",
+    ];
+    let preview = cli(dir.path(), &server)
+        .env_remove("VOLTAGE_EXECUTE")
+        .args(args)
+        .arg("--preimage-file")
+        .arg(&path)
+        .assert()
+        .code(6);
+    assert_eq!(json_stdout(&preview)["data"]["body"]["payment_hash"], hash);
+    assert!(!stdout(&preview).contains(&preimage));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    respond_once(
+        &server,
+        route("POST", payments_path()).and(body_json(expected)),
+        accepted(),
+    )
+    .await;
+    let sent = cli(dir.path(), &server)
+        .args(args)
+        .arg("--preimage-file")
+        .arg(&path)
+        .arg("--execute")
+        .assert()
+        .success();
+    assert!(!stdout(&sent).contains(&preimage) && !stderr(&sent).contains(&preimage));
+    server.verify().await;
+    for request in server.received_requests().await.unwrap() {
+        assert!(!String::from_utf8_lossy(&request.body).contains(&preimage));
+    }
+}
+
+#[tokio::test]
+async fn a_hold_receive_rejects_a_bad_preimage_file_before_any_request() {
+    use std::os::unix::fs::PermissionsExt;
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let open = files.path().join("open.preimage");
+    write_preimage(&open);
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let bad = files.path().join("bad.preimage");
+    std::fs::write(&bad, "not-a-preimage-but-secret\n").unwrap();
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let good = files.path().join("good.preimage");
+    write_preimage(&good);
+    let receive = |file: &Path, extra: &[&str]| {
+        let mut command = cli(dir.path(), &server);
+        command
+            .args([
+                "payments",
+                "receive",
+                "--org",
+                ORG,
+                "--env",
+                ENV,
+                "--wallet",
+                WALLET,
+                "--currency",
+                "btc",
+                "--amount",
+                "1000",
+                "--unit",
+                "sats",
+                "--execute",
+                "--preimage-file",
+            ])
+            .arg(file)
+            .args(extra);
+        command.assert()
+    };
+    for file in [&open, &bad, &files.path().join("absent")] {
+        let result = receive(file, &["--kind", "bolt11hold"]).code(2);
+        assert!(!stderr(&result).contains("secret"));
+    }
+    receive(&good, &["--kind", "bolt11"]).code(2);
+    receive(
+        &good,
+        &["--kind", "bolt11hold", "--payment-hash", &"ab".repeat(32)],
+    )
+    .code(2);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_preimage_file_backs_one_invoice_and_a_retry_of_that_invoice_is_allowed() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let path = files.path().join("hold-1.preimage");
+    write_preimage(&path);
+    server
+        .register(route("POST", payments_path()).respond_with(accepted()))
+        .await;
+    let receive = |id: &str| {
+        let mut command = cli(dir.path(), &server);
+        command
+            .args([
+                "payments",
+                "receive",
+                "--org",
+                ORG,
+                "--env",
+                ENV,
+                "--wallet",
+                WALLET,
+                "--currency",
+                "btc",
+                "--kind",
+                "bolt11hold",
+                "--amount",
+                "1000",
+                "--unit",
+                "sats",
+                "--execute",
+                "--id",
+                id,
+                "--preimage-file",
+            ])
+            .arg(&path);
+        command.assert()
+    };
+    receive(RESOURCE).success();
+    // The same payment may be resubmitted, as after an uncertain result.
+    receive(RESOURCE).success();
+    let other = receive("55555555-5555-4555-8555-555555555555").code(2);
+    assert!(stderr(&other).contains("must never be reused"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
