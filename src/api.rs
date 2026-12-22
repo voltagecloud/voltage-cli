@@ -10,20 +10,22 @@ use crate::{
     auth::{self, ApiCredential, Resolver},
     backoff::{Backoff, POLL_CEILING},
     balance,
-    cli::{ApiInvocation, GlobalFlags, Origin, Requested},
+    cli::{ApiInvocation, BodySource, GlobalFlags, Origin, Requested, SettleFlags},
     config::{
         API_URL, EXECUTE_VARIABLE, Scope, Settings, Source, new_private, private_dir, read_private,
         read_secret, shell_word,
     },
-    dry_run,
+    dry_run, durable,
     error::{CredentialSources, ErrorDetail, ErrorKind, ResponseLimit},
-    input::{PaginationMode, Request},
+    input::{PaginationMode, Request, check_settlement},
     output::{Envelope, LiveScreen, NextStep, Outcome, Output},
     payment::{Currency, PaymentDirection, PaymentView, ReceiveKind, WaitProgress, WaitTarget},
+    preimage::Preimage,
     price::{PRICE_URL, PriceService, UsdPerBtc},
     qr,
     registry::{AuthScheme, Method, Operation, OperationId, operation},
     secret::Secret,
+    settlement::{self, Binding},
     style::{Depth, Line, Role},
     terminal::{self, Terminal},
     timeline::Timeline,
@@ -36,6 +38,7 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     io::Write,
+    path::Path,
     sync::{
         Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -59,6 +62,8 @@ const SESSION_POLL_START: Duration = Duration::from_millis(100);
 /// The one read that reconciles an interrupted payment submission.
 const RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
 const JOURNAL_DIR: &str = "requests";
+/// One record per hold payment hash, so a preimage backs one invoice only.
+const HOLD_HASH_DIR: &str = "hold-hashes";
 
 /// Credential the client presents, decided once from the operation's auth scheme.
 enum Authorization {
@@ -639,7 +644,7 @@ pub async fn execute(
     if request.pagination_mode() == PaginationMode::Offset && operation.has_parameter("cursor") {
         api.terminal.important(OFFSET_PAGINATION_DEPRECATED);
     }
-    let call = Call {
+    let mut call = Call {
         api,
         global,
         resolver,
@@ -649,6 +654,14 @@ pub async fn execute(
         request,
         out,
     };
+    // A settlement's body exists only after the hold and its acceptance are verified.
+    let run = match &invocation.body {
+        Some(BodySource::Settle(flags)) => {
+            call.seal_settlement(flags).await?;
+            Run::plan(invocation, &call.request, scope)
+        }
+        _ => run,
+    };
     match run {
         Run::EventStream => call.api.stream(&call.request, call.out).await,
         Run::Read(read) => {
@@ -657,10 +670,7 @@ pub async fn execute(
             }
             call.read(read).await
         }
-        Run::Mutation(mutation) => {
-            call.mutate(mutation, resolver.settings, resolver.submission)
-                .await
-        }
+        Run::Mutation(mutation) => call.mutate(mutation, resolver.submission).await,
     }
 }
 
@@ -896,6 +906,43 @@ struct Call<'a> {
 }
 
 impl Call<'_> {
+    /// Verify acceptance with the scoped payment read and seal the request. Nothing is sent
+    /// to the settle route here; a retry reuses the retained request.
+    async fn seal_settlement(&mut self, flags: &SettleFlags) -> Result<()> {
+        let scope = self.scope;
+        let payment_id = self
+            .request
+            .resource_id
+            .ok_or_else(|| Error::usage("payments settle needs a payment ID"))?;
+        let binding = Binding {
+            organization_id: scope.require_org()?,
+            environment_id: scope.single_env()?,
+            payment_id,
+            wallet_id: scope.wallet,
+        };
+        let preimage = Preimage::read(&flags.preimage_file)?;
+        let dir = &self.resolver.settings.dir;
+        let path = operation(OperationId::GetPayment)
+            .path
+            .replace("{organization_id}", &binding.organization_id.to_string())
+            .replace("{environment_id}", &binding.environment_id.to_string())
+            .replace("{payment_id}", &payment_id.to_string());
+        let payment = self.api.read(&path).await?.body;
+        let terms = settlement::terms(&payment, &binding, &preimage.payment_hash())?;
+        // Keep the interrupt handler responsive while sealing and syncing the file.
+        // Only the awaiting command can submit the prepared request.
+        let dir = dir.clone();
+        let body = tokio::task::spawn_blocking(move || {
+            settlement::body(&dir, &binding, &terms, &preimage, auth::now())
+        })
+        .await
+        .map_err(|_| Error::usage("Settlement preparation was interrupted"))??;
+        check_settlement(&body)?;
+        self.request.body_id = body["id"].as_str().and_then(|id| id.parse().ok());
+        self.request.body = Some(body);
+        Ok(())
+    }
+
     async fn read(mut self, read: Read) -> Result<()> {
         let operation = self.invocation.operation;
         if matches!(read.then, ReadThen::Watch { .. }) {
@@ -1085,14 +1132,29 @@ impl Call<'_> {
         self.out.preface(&headline.lines(glyphs, depth))
     }
 
+    /// Reserve hold hashes and persist recovery data before recording submission.
+    async fn prepare_recovery(&self, id: Option<Uuid>) -> Result<()> {
+        let (Some(id), Some(body)) = (id, &self.request.body) else {
+            return Ok(());
+        };
+        let settings = self.resolver.settings;
+        let operation = self.invocation.operation;
+        let terminal = self.api.terminal;
+        if operation.id != OperationId::SettlePayment {
+            reserve_hold_hash(settings, body, id)?;
+            return journal(&settings.dir, operation, self.scope, body, id, terminal);
+        }
+        // A sealed settlement only carries id and payload. Keep its journal sync
+        // interruptible without moving submission into the blocking task.
+        let (dir, scope, body) = (settings.dir.clone(), self.scope.clone(), body.clone());
+        tokio::task::spawn_blocking(move || journal(&dir, operation, &scope, &body, id, terminal))
+            .await
+            .map_err(|_| Error::usage("Settlement journal was interrupted"))?
+    }
+
     /// Verify and journal, then send the mutation exactly once. A transport
     /// failure is reported as an uncertain submission unless reconciliation proves acceptance.
-    async fn mutate(
-        mut self,
-        mutation: Mutation,
-        settings: &Settings,
-        submission: &SubmissionState,
-    ) -> Result<()> {
+    async fn mutate(mut self, mutation: Mutation, submission: &SubmissionState) -> Result<()> {
         let operation = self.invocation.operation;
         let scope = self.scope;
         if mutation.verify_wallet_environment {
@@ -1103,9 +1165,7 @@ impl Call<'_> {
         if operation.id == OperationId::CreatePayment && self.request.is_consequential(operation) {
             self.api.terminal.important(PAYMENT_FEE_LIMIT_NOTE);
         }
-        if let (Some(id), Some(body)) = (mutation.journal_id, &self.request.body) {
-            journal(settings, operation, scope, body, id, self.api.terminal)?;
-        }
+        self.prepare_recovery(mutation.journal_id).await?;
         submission.record(operation.id, self.request.resource_id, scope);
         let sent = self
             .api
@@ -1231,9 +1291,14 @@ fn check_invoice_flags(invocation: &ApiInvocation, request: &Request) -> Result<
             "--qr and --copy are only available for payments receive and payments get",
         ));
     }
-    if receive_alias && request.receive_kind() != Some(ReceiveKind::Bolt11) {
+    if receive_alias
+        && !matches!(
+            request.receive_kind(),
+            Some(ReceiveKind::Bolt11 | ReceiveKind::Bolt11Hold)
+        )
+    {
         return Err(Error::usage(
-            "--qr and --copy require a BOLT11 receive (--kind bolt11)",
+            "--qr and --copy require a BOLT11 receive (--kind bolt11 or bolt11hold)",
         ));
     }
     Ok(())
@@ -1287,9 +1352,57 @@ impl JournalRecord {
     }
 }
 
+/// A hold invoice's payment hash backs one invoice. Reusing a preimage across invoices lets
+/// anyone who learns it from one settlement take the other's funds, so a second invoice with
+/// the same hash is refused. The same payment ID may resubmit, as a retry does.
+fn reserve_hold_hash(settings: &Settings, body: &Value, id: Uuid) -> Result<()> {
+    let Some(hash) = body
+        .get("payment_hash")
+        .and_then(Value::as_str)
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return Ok(());
+    };
+    durable::create_private_dir(&settings.dir)?;
+    let dir = settings.dir.join(HOLD_HASH_DIR);
+    durable::create_private_dir(&dir)?;
+    let path = dir.join(format!("{}.json", hash.to_ascii_lowercase()));
+    if path.exists() {
+        let previous = read_private(&path)?;
+        if previous.trim() == id.to_string() {
+            // An earlier attempt may have failed to flush this file; confirm it now.
+            return durable::resync(&path).map_err(|error| error.with_hint(retry_hint(id)));
+        }
+        return Err(hash_conflict());
+    }
+    durable::create_new(&path, id.to_string().as_bytes()).map_err(|error| {
+        // A failed directory flush keeps the record, and the retry confirms it. Only name
+        // the ID when the record is this payment's: a caller that lost the race to publish
+        // holds an ID that was never saved, and repeating it would be refused.
+        match read_private(&path) {
+            Ok(saved) if saved.trim() == id.to_string() => error.with_hint(retry_hint(id)),
+            Ok(_) => hash_conflict(),
+            Err(_) => error,
+        }
+    })
+}
+
+fn hash_conflict() -> Error {
+    Error::usage(
+        "This payment hash already backs another hold invoice; a preimage must never be reused",
+    )
+    .with_hint("Create a new file with `voltage payments generate-preimage` for each invoice.")
+}
+
+/// A kept reservation belongs to this payment ID. Repeating the command without `--id` draws
+/// a new ID, which the reservation then refuses, so the hint names the ID to repeat.
+fn retry_hint(id: Uuid) -> String {
+    format!("The reservation was kept for payment {id}. Run the same command again with --id {id}.")
+}
+
 /// Record an ID-bearing mutation before submission so an ambiguous outcome can be reconciled.
 fn journal(
-    settings: &Settings,
+    root: &Path,
     operation: &Operation,
     scope: &Scope,
     body: &Value,
@@ -1297,8 +1410,8 @@ fn journal(
     terminal: Terminal,
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
-    private_dir(&settings.dir)?;
-    let dir = settings.dir.join(JOURNAL_DIR);
+    private_dir(root)?;
+    let dir = root.join(JOURNAL_DIR);
     private_dir(&dir)?;
     let record = JournalRecord {
         resource_id: id,
@@ -1506,7 +1619,7 @@ impl Call<'_> {
         let mut backoff = Backoff::new(
             match until {
                 WaitTarget::Ready => READY_POLL_START,
-                WaitTarget::Completed => COMPLETION_POLL_START,
+                WaitTarget::Accepted | WaitTarget::Completed => COMPLETION_POLL_START,
             },
             POLL_CEILING,
         );
@@ -1520,7 +1633,7 @@ impl Call<'_> {
             // Waiting on to settlement needs the invoice now; a wait that ends at `ready` shows
             // it after the result, so the code is what stays on screen.
             if invocation.presents_invoice()
-                && until == WaitTarget::Completed
+                && until != WaitTarget::Ready
                 && !invoice_presented
                 && let Some(invoice) = view.invoice()
             {
@@ -1893,10 +2006,7 @@ mod tests {
             )
         );
     }
-    use crate::{
-        cli::{Command, Invocation},
-        config::Config,
-    };
+    use crate::cli::{Command, Invocation};
     use reqwest::header::{HeaderMap, HeaderValue};
     use serde_json::json;
 
@@ -1919,7 +2029,7 @@ mod tests {
         full.extend_from_slice(args);
         match Invocation::try_parse_from(full).unwrap().command {
             Command::Api(api) => *api,
-            Command::Local(_) => panic!("expected an API command"),
+            Command::Local(_) | Command::GeneratePreimage(_) => panic!("expected an API command"),
         }
     }
 
@@ -2431,25 +2541,39 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let settings = Settings {
-            dir: dir.path().to_path_buf(),
-            config: Config::default(),
-        };
+        let settings = Settings::open(dir.path().to_path_buf()).unwrap();
         let create_payment = operation(OperationId::CreatePayment);
         let id = Uuid::nil();
         let body = json!({"id": id, "wallet_id": WALLET});
         let terminal = Terminal::new(false, false);
-        journal(&settings, create_payment, &scope(), &body, id, terminal).unwrap();
-        journal(&settings, create_payment, &scope(), &body, id, terminal).unwrap();
+        journal(&settings.dir, create_payment, &scope(), &body, id, terminal).unwrap();
+        journal(&settings.dir, create_payment, &scope(), &body, id, terminal).unwrap();
         let changed = json!({"id": id, "wallet_id": ORG});
-        let error =
-            journal(&settings, create_payment, &scope(), &changed, id, terminal).unwrap_err();
+        let error = journal(
+            &settings.dir,
+            create_payment,
+            &scope(),
+            &changed,
+            id,
+            terminal,
+        )
+        .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Usage);
         let other_scope = Scope {
             envs: Vec::new(),
             ..scope()
         };
-        assert!(journal(&settings, create_payment, &other_scope, &body, id, terminal).is_err());
+        assert!(
+            journal(
+                &settings.dir,
+                create_payment,
+                &other_scope,
+                &body,
+                id,
+                terminal
+            )
+            .is_err()
+        );
         let record: JournalRecord = serde_json::from_str(
             &std::fs::read_to_string(dir.path().join(JOURNAL_DIR).join(format!("{id}.json")))
                 .unwrap(),
@@ -2572,7 +2696,7 @@ mod tests {
         let request = Request::build(&onchain, &scope(), None).unwrap();
         assert_eq!(
             check_invoice_flags(&onchain, &request).unwrap_err().message,
-            "--qr and --copy require a BOLT11 receive (--kind bolt11)"
+            "--qr and --copy require a BOLT11 receive (--kind bolt11 or bolt11hold)"
         );
         let create = invocation(&["payments", "create", "--data", "-", "--qr"]);
         let error = check_invoice_flags(&create, &list_request(&["payments", "list"])).unwrap_err();
@@ -2604,5 +2728,127 @@ mod tests {
             bounded_body(response, 64).await.ok().map(|body| body.len()),
             Some(64)
         );
+    }
+
+    /// The creator of a reservation fails to flush its directory after another caller has
+    /// already found the record. The record must stay, for that caller and for the retry.
+    #[cfg(unix)]
+    #[test]
+    fn a_reservation_found_by_another_caller_survives_the_creators_failed_flush() {
+        use crate::durable::faults;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc::channel;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+        let hash = "ab".repeat(32);
+        let body = json!({"payment_hash": hash});
+        let (first, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let record = dir.path().join(HOLD_HASH_DIR).join(format!("{hash}.json"));
+        let (reached, published) = channel();
+        let (resume, resumed) = channel();
+        let creator = std::thread::scope(|scope| {
+            let creator = scope.spawn(|| {
+                faults::pause_directory_flush(reached, resumed);
+                faults::fail_directory_after_publishing(Some(record.clone()));
+                reserve_hold_hash(&settings, &body, first)
+            });
+            // Let the creator's earlier flushes pass; stop it at the one after the link.
+            loop {
+                published.recv_timeout(faults::BOUND).unwrap();
+                if record.exists() {
+                    break;
+                }
+                let _ = resume.send(());
+            }
+            // The same payment ID, retrying elsewhere, confirms the record and may go on.
+            reserve_hold_hash(&settings, &body, first).unwrap();
+            // Another invoice still may not take the hash.
+            let refused = reserve_hold_hash(&settings, &body, other).unwrap_err();
+            assert!(refused.to_string().contains("already backs another"));
+            let _ = resume.send(());
+            creator.join().unwrap()
+        });
+        let error = creator.unwrap_err();
+        assert!(error.to_string().contains("Cannot flush"), "{error}");
+        let hint = error.hint.as_deref().unwrap();
+        assert!(
+            hint.contains("kept") && hint.contains(&format!("--id {first}")),
+            "{hint}"
+        );
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), first.to_string());
+        // The creator's own retry and a later process find the same record.
+        reserve_hold_hash(&settings, &body, first).unwrap();
+        assert!(reserve_hold_hash(&settings, &body, other).is_err());
+    }
+
+    /// Two receives with the same hash and different generated IDs race to publish. The loser's
+    /// link fails after the winner's record exists; it must be refused as a conflict, with no
+    /// hint to repeat its own ID, which was never saved.
+    #[cfg(unix)]
+    #[test]
+    fn the_caller_that_loses_the_race_for_a_hash_is_refused_without_a_misleading_id() {
+        use crate::durable::faults;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc::channel;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+        let hash = "ef".repeat(32);
+        let body = json!({"payment_hash": hash});
+        let (winner, loser) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let record = dir.path().join(HOLD_HASH_DIR).join(format!("{hash}.json"));
+        let (reached, at_link) = channel();
+        let (resume, resumed) = channel();
+        let refused = std::thread::scope(|scope| {
+            let loser_run = scope.spawn(|| {
+                faults::pause_link(reached, resumed);
+                reserve_hold_hash(&settings, &body, loser)
+            });
+            // The loser has seen no record and stands at its link; the winner publishes now.
+            at_link.recv_timeout(faults::BOUND).unwrap();
+            reserve_hold_hash(&settings, &body, winner).unwrap();
+            let _ = resume.send(());
+            loser_run.join().unwrap()
+        });
+        let error = refused.unwrap_err();
+        assert!(
+            error.to_string().contains("already backs another"),
+            "{error}"
+        );
+        let hint = error.hint.as_deref().unwrap_or_default();
+        assert!(
+            !hint.contains("--id") && !hint.contains(&loser.to_string()),
+            "{hint}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            winner.to_string()
+        );
+        reserve_hold_hash(&settings, &body, winner).unwrap();
+    }
+
+    /// A generated ID is unknown to the user, so the error of a kept reservation names it:
+    /// repeating the command without `--id` would draw another ID, which is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_reservation_names_a_generated_id_and_refuses_a_different_one() {
+        use crate::durable::faults;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+        let hash = "cd".repeat(32);
+        let body = json!({"payment_hash": hash});
+        let record = dir.path().join(HOLD_HASH_DIR).join(format!("{hash}.json"));
+        let generated = Uuid::new_v4();
+        faults::fail_directory_after_publishing(Some(record));
+        let error = reserve_hold_hash(&settings, &body, generated).unwrap_err();
+        faults::fail_directory_after_publishing(None);
+        let hint = error.hint.unwrap();
+        assert!(hint.contains(&format!("--id {generated}")), "{hint}");
+        let refused = reserve_hold_hash(&settings, &body, Uuid::new_v4()).unwrap_err();
+        assert!(refused.to_string().contains("already backs another"));
+        reserve_hold_hash(&settings, &body, generated).unwrap();
     }
 }
