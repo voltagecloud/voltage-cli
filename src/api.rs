@@ -1133,23 +1133,40 @@ impl Call<'_> {
     }
 
     /// Reserve hold hashes and persist recovery data before recording submission.
-    async fn prepare_recovery(&self, id: Option<Uuid>) -> Result<()> {
+    async fn prepare_recovery(&self, id: Option<Uuid>) -> Result<Recovery> {
         let (Some(id), Some(body)) = (id, &self.request.body) else {
-            return Ok(());
+            return Ok(Recovery::Ordinary);
         };
         let settings = self.resolver.settings;
         let operation = self.invocation.operation;
         let terminal = self.api.terminal;
-        if operation.id != OperationId::SettlePayment {
-            reserve_hold_hash(settings, body, id)?;
-            return journal(&settings.dir, operation, self.scope, body, id, terminal);
-        }
-        // A sealed settlement only carries id and payload. Keep its journal sync
-        // interruptible without moving submission into the blocking task.
-        let (dir, scope, body) = (settings.dir.clone(), self.scope.clone(), body.clone());
-        tokio::task::spawn_blocking(move || journal(&dir, operation, &scope, &body, id, terminal))
+        let action = if operation.id == OperationId::SettlePayment {
+            // Keep sealed settlement sync interruptible without submitting in the blocking task.
+            let (dir, scope, body) = (settings.dir.clone(), self.scope.clone(), body.clone());
+            tokio::task::spawn_blocking(move || {
+                journal(&dir, operation, &scope, &body, id, terminal)
+            })
             .await
-            .map_err(|_| Error::usage("Settlement journal was interrupted"))?
+            .map_err(|_| Error::usage("Settlement journal was interrupted"))??
+        } else {
+            reserve_hold_hash(settings, body, id)?;
+            journal(&settings.dir, operation, self.scope, body, id, terminal)?
+        };
+        let JournalAction::CheckApproval(previous) = action else {
+            return Ok(Recovery::Ordinary);
+        };
+        let path = format!("{}/{id}", self.request.path);
+        let found = self.api.read(&path).await?;
+        if !send_projection(&found.body, id, CheckStage::Approved) {
+            return Err(Error::usage(format!(
+                "Payment {id} is not an approved send check. Inspect it before proceeding."
+            )));
+        }
+        // Never hold the process lock over HTTP. Two callers may see approval,
+        // but only one can consume the original check record.
+        let _lock = settings.lock(terminal).await?;
+        previous.claim_promotion(&settings.dir)?;
+        Ok(Recovery::Promotion)
     }
 
     /// Verify and journal, then send the mutation exactly once. A transport
@@ -1165,7 +1182,7 @@ impl Call<'_> {
         if operation.id == OperationId::CreatePayment && self.request.is_consequential(operation) {
             self.api.terminal.important(PAYMENT_FEE_LIMIT_NOTE);
         }
-        self.prepare_recovery(mutation.journal_id).await?;
+        let recovery = self.prepare_recovery(mutation.journal_id).await?;
         submission.record(operation.id, self.request.resource_id, scope);
         let sent = self
             .api
@@ -1179,7 +1196,7 @@ impl Call<'_> {
         let (response, reconciled) = match sent {
             Ok(response) => (response, false),
             Err(error) if mutation.reconcile && error.is_transport() => {
-                match reconcile_payment(&self.api, &self.request, scope).await {
+                match reconcile_payment(&self.api, &self.request, scope, recovery).await {
                     Some(response) => (response, true),
                     None => return Err(uncertain(error, &self.request, scope)),
                 }
@@ -1331,9 +1348,40 @@ async fn verify_wallet_environment(api: &Api, scope: &Scope, wallet: Option<Uuid
 
 const PAYMENT_FEE_LIMIT_NOTE: &str = "Network/provider fee limits exclude additional processing fees. The wallet determines the network.";
 
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Recovery {
+    #[default]
+    Ordinary,
+    Promotion,
+}
+
+#[derive(Debug)]
+enum JournalAction {
+    Recorded,
+    CheckApproval(JournalRecord),
+}
+
+enum CheckStage {
+    Approved,
+    Promoted,
+}
+
+fn send_projection(body: &Value, id: Uuid, stage: CheckStage) -> bool {
+    let view = PaymentView::from_body(body);
+    view.id == Some(id)
+        && view.direction == Some(PaymentDirection::Send)
+        && match stage {
+            CheckStage::Approved => body["check_only"] == true && body["status"] == "approved",
+            CheckStage::Promoted => body["check_only"] == false,
+        }
+}
+
 /// What the recovery journal remembers about a submission: never the body itself.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct JournalRecord {
+    #[serde(default)]
+    recovery: Recovery,
     resource_id: Uuid,
     operation: OperationId,
     organization_id: Option<Uuid>,
@@ -1343,13 +1391,49 @@ struct JournalRecord {
 }
 
 impl JournalRecord {
-    /// The same ID may be resubmitted only with the same request in the same scope.
-    fn describes_same_request(&self, other: &Self) -> bool {
-        self.request_sha256 == other.request_sha256
-            && self.organization_id == other.organization_id
-            && self.environment_ids == other.environment_ids
-            && self.operation == other.operation
+    fn action(self, next: &Self, body: &Value) -> Result<JournalAction> {
+        if self.recovery == Recovery::Promotion {
+            return Err(promotion_attempted(self.resource_id));
+        }
+        if self.resource_id == next.resource_id
+            && self.request_sha256 == next.request_sha256
+            && self.organization_id == next.organization_id
+            && self.environment_ids == next.environment_ids
+        {
+            if self.operation == next.operation {
+                return Ok(JournalAction::Recorded);
+            }
+            if self.operation == OperationId::CheckPayment
+                && next.operation == OperationId::CreatePayment
+            {
+                crate::input::validate_direct_check(body)?;
+                return Ok(JournalAction::CheckApproval(self));
+            }
+        }
+        Err(Error::usage(
+            "This resource ID was previously used for a different request; reconcile it before proceeding",
+        ))
     }
+
+    fn claim_promotion(mut self, root: &Path) -> Result<()> {
+        let path = root
+            .join(JOURNAL_DIR)
+            .join(format!("{}.json", self.resource_id));
+        let current: Self = serde_json::from_str(&read_private(&path)?)?;
+        if current != self {
+            return Err(promotion_attempted(self.resource_id));
+        }
+        self.operation = OperationId::CreatePayment;
+        self.recovery = Recovery::Promotion;
+        self.created_at = auth::now();
+        crate::config::atomic_write(&path, &serde_json::to_vec(&self)?)
+    }
+}
+
+fn promotion_attempted(id: Uuid) -> Error {
+    Error::usage(format!(
+        "Promotion may already have been submitted. Inspect payment {id} before proceeding."
+    ))
 }
 
 /// A hold invoice's payment hash backs one invoice. Reusing a preimage across invoices lets
@@ -1408,13 +1492,14 @@ fn journal(
     body: &Value,
     id: Uuid,
     terminal: Terminal,
-) -> Result<()> {
+) -> Result<JournalAction> {
     use sha2::{Digest, Sha256};
     private_dir(root)?;
     let dir = root.join(JOURNAL_DIR);
     private_dir(&dir)?;
     let record = JournalRecord {
         resource_id: id,
+        recovery: Recovery::Ordinary,
         operation: operation.id,
         organization_id: scope.org,
         environment_ids: scope.envs.clone(),
@@ -1424,12 +1509,7 @@ fn journal(
     let path = dir.join(format!("{id}.json"));
     if path.exists() {
         let previous: JournalRecord = serde_json::from_str(&read_private(&path)?)?;
-        if !previous.describes_same_request(&record) {
-            return Err(Error::usage(
-                "This resource ID was previously used for a different request; reconcile it before proceeding",
-            ));
-        }
-        return Ok(());
+        return previous.action(&record, body);
     }
     let mut file = new_private(&path)?;
     file.write_all(&serde_json::to_vec(&record)?)?;
@@ -1438,7 +1518,7 @@ fn journal(
         "Resource ID: {id}. Recovery record: {}",
         path.display()
     ));
-    Ok(())
+    Ok(JournalAction::Recorded)
 }
 
 /// What this command may have changed, for reporting an interruption. A write is recorded
@@ -1581,7 +1661,12 @@ pub(crate) fn profile_offer_interrupted(account: &str) -> Error {
 
 /// A read can establish acceptance without sending the mutation again. A missing
 /// projection remains uncertain and keeps the original recovery record.
-async fn reconcile_payment(api: &Api, request: &Request, scope: &Scope) -> Option<Response> {
+async fn reconcile_payment(
+    api: &Api,
+    request: &Request,
+    scope: &Scope,
+    recovery: Recovery,
+) -> Option<Response> {
     let id = request.resource_id?;
     let org = scope.org?;
     let env = scope.single_env().ok()?;
@@ -1590,7 +1675,11 @@ async fn reconcile_payment(api: &Api, request: &Request, scope: &Scope) -> Optio
         .await
         .ok()?
         .ok()?;
-    if PaymentView::from_body(&found.body).id != Some(id) {
+    let accepted = match recovery {
+        Recovery::Ordinary => PaymentView::from_body(&found.body).id == Some(id),
+        Recovery::Promotion => send_projection(&found.body, id, CheckStage::Promoted),
+    };
+    if !accepted {
         return None;
     }
     api.terminal.important(format!(
@@ -2534,6 +2623,47 @@ mod tests {
         let detail = serde_json::to_value(error.detail.unwrap()).unwrap();
         assert!(detail["resource_id"].is_null());
         assert_eq!(detail["outcome"], "unknown");
+    }
+
+    #[test]
+    fn promotion_write_failures_and_stale_claims_never_authorize_submission() {
+        use crate::config::write_faults::{self, Fault};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("private");
+        let id = Uuid::nil();
+        let body = json!({"id":id,"wallet_id":WALLET,"type":"bolt11","data":{"payment_request":"example"}});
+        let record = |op| {
+            journal(
+                &root,
+                operation(op),
+                &scope(),
+                &body,
+                id,
+                Terminal::new(false, false),
+            )
+        };
+        record(OperationId::CheckPayment).unwrap();
+        // A pre-0.3 record has no recovery discriminator.
+        let path = root.join(JOURNAL_DIR).join(format!("{id}.json"));
+        let mut legacy: Value = serde_json::from_str(&read_private(&path).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("recovery");
+        crate::config::atomic_write(&path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let candidate = || {
+            let JournalAction::CheckApproval(check) = record(OperationId::CreatePayment).unwrap()
+            else {
+                panic!("expected approval check");
+            };
+            check
+        };
+        let stale = candidate();
+        write_faults::set([Some(Fault::BeforeRename)]);
+        assert!(candidate().claim_promotion(&root).is_err());
+        write_faults::set([Some(Fault::AfterRename)]);
+        assert!(candidate().claim_promotion(&root).is_err());
+        let saved = std::fs::read(&path).unwrap();
+        assert!(stale.claim_promotion(&root).is_err());
+        assert!(record(OperationId::CreatePayment).is_err());
+        assert_eq!(saved, std::fs::read(path).unwrap());
     }
 
     #[test]
