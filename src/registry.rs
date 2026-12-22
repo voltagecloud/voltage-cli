@@ -19,13 +19,18 @@ pub enum OperationId {
     GetAllOrganizationsWalletsAsUser,
     CreateWallet,
     GetWallet,
+    GetWalletSummary,
     DeleteWallet,
     UpdateWallet,
     GetWalletLedgerAsUser,
     GetWalletPolicies,
     UpdateWalletPolicies,
+    GetHoldInvoiceSettings,
+    SetHoldInvoicePreference,
     GetPayments,
     CreatePayment,
+    SettlePayment,
+    CancelPayment,
     CreateTreasuryMovement,
     CheckPayment,
     GetPaymentSummary,
@@ -66,18 +71,23 @@ pub enum OperationId {
 
 impl OperationId {
     /// Every variant, in contract order, for exhaustiveness checks.
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 52] = [
         Self::GetAllOrganizationSupportedAssets,
         Self::GetAllOrganizationsWalletsAsUser,
         Self::CreateWallet,
         Self::GetWallet,
+        Self::GetWalletSummary,
         Self::DeleteWallet,
         Self::UpdateWallet,
         Self::GetWalletLedgerAsUser,
         Self::GetWalletPolicies,
         Self::UpdateWalletPolicies,
+        Self::GetHoldInvoiceSettings,
+        Self::SetHoldInvoicePreference,
         Self::GetPayments,
         Self::CreatePayment,
+        Self::SettlePayment,
+        Self::CancelPayment,
         Self::CreateTreasuryMovement,
         Self::CheckPayment,
         Self::GetPaymentSummary,
@@ -275,6 +285,7 @@ pub enum ResourceTarget {
     DeliveryId,
     QuoteId,
     SessionId,
+    ResourceId,
 }
 
 impl ResourceTarget {
@@ -289,6 +300,7 @@ impl ResourceTarget {
             Self::DeliveryId => "delivery_id",
             Self::QuoteId => "quote_id",
             Self::SessionId => "session_id",
+            Self::ResourceId => "resource_id",
         }
     }
 
@@ -303,6 +315,7 @@ impl ResourceTarget {
             Self::DeliveryId => "DELIVERY_ID",
             Self::QuoteId => "QUOTE_ID",
             Self::SessionId => "SESSION_ID",
+            Self::ResourceId => "RESOURCE_ID",
         }
     }
 }
@@ -522,14 +535,10 @@ mod tests {
 
     #[test]
     fn only_lists_without_paging_return_everything_at_once() {
+        assert!(operation(OperationId::GetWebhooksAsUser).lists_everything_at_once());
+        // Paginated lists, a single read, and a change are not.
         for id in [
             OperationId::GetAllOrganizationsWalletsAsUser,
-            OperationId::GetWebhooksAsUser,
-        ] {
-            assert!(operation(id).lists_everything_at_once(), "{id:?}");
-        }
-        // A paginated list, a single read, and a change are not.
-        for id in [
             OperationId::GetPayments,
             OperationId::GetWallet,
             OperationId::CreateWallet,
@@ -601,6 +610,7 @@ mod tests {
             ResourceTarget::DeliveryId,
             ResourceTarget::QuoteId,
             ResourceTarget::SessionId,
+            ResourceTarget::ResourceId,
         ] {
             assert_eq!(target.parameter_name().to_uppercase(), target.value_name());
         }
@@ -640,11 +650,9 @@ mod tests {
         let parameter = |name: &str| payments.parameters.iter().find(|p| p.name == name).unwrap();
         assert_eq!(parameter("sort_order").values, ["ASC", "DESC"]);
         assert_eq!(parameter("direction").values, ["send", "receive"]);
-        assert!(
-            parameter("statuses")
-                .values
-                .contains(&"completed".to_string())
-        );
+        for status in ["completed", "accepted"] {
+            assert!(parameter("statuses").values.contains(&status.to_string()));
+        }
         assert!(parameter("limit").values.is_empty());
         assert!(parameter("metadata").values.is_empty());
     }

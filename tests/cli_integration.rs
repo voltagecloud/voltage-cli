@@ -5,6 +5,10 @@
 //! service. Payment waits poll with jittered backoff, so tests count requests only where the
 //! mocked response sequence makes the count deterministic.
 
+// Hold settlement tests need private preimage files, which exist only on Unix; their helpers
+// are unused where those tests are not built.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use assert_cmd::{Command, assert::Assert};
 use serde_json::{Value, json};
 use std::{
@@ -21,9 +25,7 @@ use tempfile::TempDir;
 #[cfg(unix)]
 use tokio::sync::Notify;
 use voltage_cli::{
-    config::{
-        self, Account, AccountKind, Config, Credential, CredentialStore, Login, Profile, Settings,
-    },
+    config::{self, Account, AccountKind, Credential, CredentialStore, Login, Profile, Settings},
     registry::{AuthScheme, Method, OPERATIONS, OperationId, ResourceTarget},
     secret::Secret,
 };
@@ -107,6 +109,48 @@ fn version_leads_with_the_cargo_version_and_marks_the_build_separately() {
         build.is_empty() || (build.starts_with(" (") && build.ends_with(')')),
         "{line}"
     );
+}
+
+#[test]
+fn feedback_prints_a_scrubbed_issue_link_without_configuration_or_a_browser() {
+    let dir = private_tempdir();
+    let wallet = "6f1c2a9e-1b2d-4c3e-8f40-0a1b2c3d4e5f";
+    // An unreadable configuration directory does not matter: feedback reads no settings.
+    let result = Command::new(assert_cmd::cargo::cargo_bin!("voltage"))
+        .arg("--config-dir")
+        .arg(dir.path().join("missing"))
+        .args([
+            "feedback", "--json", "--title", "Wallet", "--", "wallets", "get",
+        ])
+        .args([wallet, "--profile", "secret-profile", "--json"])
+        .assert()
+        .success();
+    let output = json_stdout(&result);
+    let data = &output["data"];
+    assert_eq!(data["opened"], false);
+    assert_eq!(data["reporter"], "agent");
+    assert_eq!(data["labels"], json!(["bug"]));
+    let url = data["url"].as_str().unwrap();
+    assert!(
+        url.starts_with(
+            "https://github.com/voltagecloud/voltage-cli/issues/new?title=Wallet&body="
+        )
+    );
+    let body = data["body"].as_str().unwrap();
+    assert!(
+        body.contains("- Command: `voltage wallets get --profile --json`"),
+        "{body}"
+    );
+    assert!(
+        body.contains("- [x] An AI agent wrote this report"),
+        "{body}"
+    );
+    let stdout = stdout(&result);
+    assert!(
+        !stdout.contains(wallet) && !stdout.contains("secret-profile"),
+        "{stdout}"
+    );
+    assert!(result.get_output().stderr.is_empty());
 }
 
 #[test]
@@ -495,10 +539,7 @@ async fn result_output_treats_an_early_closing_pipe_as_success_without_resubmitt
 }
 
 fn settings_at(dir: &Path) -> Settings {
-    Settings {
-        dir: dir.into(),
-        config: Config::default(),
-    }
+    Settings::open(dir.into()).unwrap()
 }
 
 /// A saved browser login stored in a private file, expired or good for ten minutes.
@@ -558,8 +599,14 @@ fn seeded_api_key(dir: &Path, name: &str, key: &str) -> Settings {
 }
 
 /// The saved login's access and refresh tokens.
+/// The credential saved on disk now. A `Settings` reads each secret once, so a read through
+/// one that read it before a command ran would not see what the command saved.
+fn saved_credential(settings: &Settings, name: &str) -> Option<Credential> {
+    settings_at(&settings.dir).read_credential(name).ok()
+}
+
 fn login_tokens(settings: &Settings, name: &str) -> (String, String) {
-    match settings.read_credential(name).unwrap() {
+    match saved_credential(settings, name).unwrap() {
         Credential::Login(login) => (
             login.access_token.expose().to_owned(),
             login.refresh_token.expose().to_owned(),
@@ -623,6 +670,12 @@ fn receive_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
     for op in OPERATIONS.iter() {
+        // Settlement reads the hold first and builds its own body; its tests follow below.
+        if op.id == OperationId::SettlePayment {
+            continue;
+        }
+        // Return the mock server to its pool with a fresh Tokio task budget.
+        tokio::task::yield_now().await;
         let (server, dir) = fixture().await;
         let target = if op.target == Some(ResourceTarget::WalletId) {
             WALLET
@@ -640,8 +693,12 @@ async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
             .replace("{line_id}", RESOURCE)
             .replace("{bill_id}", RESOURCE)
             .replace("{delivery_id}", RESOURCE)
-            .replace("{session_id}", RESOURCE);
-        let body = if op.id == OperationId::CreateWallet {
+            .replace("{session_id}", RESOURCE)
+            .replace("{scope}", "line_of_credit")
+            .replace("{resource_id}", RESOURCE);
+        let body = if op.id == OperationId::SetHoldInvoicePreference {
+            json!({"enabled":false})
+        } else if op.id == OperationId::CreateWallet {
             json!({"id":RESOURCE,"environment_id":ENV,"line_of_credit_id":RESOURCE,"name":"wallet","network":"mutinynet","limit":0})
         } else {
             json!({"id":RESOURCE,"wallet_id":WALLET,"currency":"btc","type":"bolt11","data":{"payment_request":"example","amount":{"currency":"btc","amount":9223372036854775807i64}},"extension":{"preserved":true}})
@@ -681,6 +738,9 @@ async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
             .args(["--org", ORG, "--env", ENV, "--show-secrets"]);
         if op.target.is_some() {
             cmd.arg(target);
+        }
+        if op.has_parameter("scope") {
+            cmd.args(["--scope", "line_of_credit"]);
         }
         if op.path.contains("{webhook_id}") && op.target != Some(ResourceTarget::WebhookId) {
             cmd.args(["--webhook", RESOURCE]);
@@ -935,16 +995,52 @@ async fn profile_credentials_override_ambient_key_and_scope() {
         ok(json!([])),
     )
     .await;
-    cli(dir.path(), &server)
+    let profiled = cli(dir.path(), &server)
         .env("VOLTAGE_ORGANIZATION_ID", RESOURCE)
         .env("VOLTAGE_ENVIRONMENT_ID", RESOURCE)
-        .args(["wallets", "list", "--profile", "stage"])
+        .args(["wallets", "list", "--profile", "stage", "--quiet"])
         .assert()
         .success();
+    // Each ignored variable is named on stderr, even under --quiet; stdout stays the result.
+    assert_eq!(
+        stderr(&profiled),
+        "warning: VOLTAGE_ORGANIZATION_ID is set but ignored because --profile stage is selected\n\
+         warning: VOLTAGE_ENVIRONMENT_ID is set but ignored because --profile stage is selected\n\
+         warning: VOLTAGE_API_KEY is set but ignored because --profile stage is selected\n"
+    );
+    assert_eq!(json_stdout(&profiled)["data"], json!([]));
     cli(dir.path(), &server)
         .args(["wallets", "list", "--profile", "stage", "--env", RESOURCE])
         .assert()
         .code(2);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_flag_over_a_set_variable_warns_and_a_used_variable_does_not() {
+    let (server, dir) = fixture().await;
+    respond(
+        &server,
+        route("GET", wallets_path(ORG)).and(header("x-api-key", ACCOUNT_KEY)),
+        ok(json!([])),
+        2,
+    )
+    .await;
+    let flagged = cli(dir.path(), &server)
+        .env("VOLTAGE_ORGANIZATION_ID", RESOURCE)
+        .args(["wallets", "list", "--org", ORG])
+        .assert()
+        .success();
+    assert_eq!(
+        stderr(&flagged),
+        "warning: VOLTAGE_ORGANIZATION_ID is set but ignored because --org is given\n"
+    );
+    let ambient = cli(dir.path(), &server)
+        .env("VOLTAGE_ORGANIZATION_ID", ORG)
+        .args(["wallets", "list"])
+        .assert()
+        .success();
+    assert_eq!(stderr(&ambient), "");
     server.verify().await;
 }
 
@@ -965,6 +1061,8 @@ async fn profiles_are_created_from_scope_and_listed_without_ambient_state() {
     ];
     let created = cli(dir.path(), &server)
         .env_remove("VOLTAGE_API_KEY")
+        .env("VOLTAGE_ORGANIZATION_ID", RESOURCE)
+        .env("VOLTAGE_ENVIRONMENT_ID", RESOURCE)
         .args(create)
         .assert()
         .success();
@@ -972,11 +1070,25 @@ async fn profiles_are_created_from_scope_and_listed_without_ambient_state() {
         json_stdout(&created)["data"],
         json!({"profile":"stage","created":true})
     );
-    cli(dir.path(), &server)
+    // The flags name what the profile saves, so the variables they override are no surprise.
+    assert_eq!(stderr(&created), "");
+    // The directory decides where it saves, so a --config-dir over the variable still warns.
+    let duplicate = cli(dir.path(), &server)
         .env_remove("VOLTAGE_API_KEY")
+        .env("VOLTAGE_ORGANIZATION_ID", RESOURCE)
+        .env("VOLTAGE_CONFIG_DIR", dir.path().join("unused"))
         .args(create)
         .assert()
         .code(2);
+    let warnings: Vec<_> = stderr(&duplicate)
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        warnings,
+        ["warning: VOLTAGE_CONFIG_DIR is set but ignored because --config-dir is given"]
+    );
     let listed = cli(dir.path(), &server)
         .args(["profiles", "list"])
         .assert()
@@ -1005,6 +1117,51 @@ async fn profiles_are_created_from_scope_and_listed_without_ambient_state() {
     let reloaded = Settings::open(settings.dir.clone()).unwrap();
     assert!(reloaded.config.profiles.is_empty());
     assert!(reloaded.config.accounts.contains_key(LOGIN_NAME));
+}
+
+#[tokio::test]
+async fn context_env_format_prints_only_set_scope_and_never_a_credential() {
+    let (server, dir) = fixture().await;
+    let mut settings = seeded_api_key(dir.path(), "stage", "stage-key");
+    settings.config.profiles.insert(
+        "stage".into(),
+        Profile {
+            organization_id: uuid(ORG),
+            environment_id: uuid(ENV),
+            account: "stage".into(),
+        },
+    );
+    settings.save().unwrap();
+    let env_format = |args: &[&str]| {
+        Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .args(["context", "--format", "env"])
+            .args(args)
+            .assert()
+    };
+
+    let profiled = env_format(&["--profile", "stage", "--wallet", WALLET]).success();
+    assert_eq!(
+        stdout(&profiled),
+        format!(
+            "VOLTAGE_ORGANIZATION_ID={ORG}\nVOLTAGE_ENVIRONMENT_ID={ENV}\nVOLTAGE_WALLET_ID={WALLET}\n"
+        )
+    );
+    // Neither the profile's saved key nor the ambient key is printed.
+    assert!(!stdout(&profiled).contains("stage-key"));
+    assert!(!stdout(&profiled).contains(ACCOUNT_KEY));
+
+    // An unset value is left out rather than printed empty.
+    let partial = env_format(&["--org", ORG]).success();
+    assert_eq!(stdout(&partial), format!("VOLTAGE_ORGANIZATION_ID={ORG}\n"));
+    assert_eq!(stdout(&env_format(&[]).success()), "");
+
+    let two = env_format(&["--org", ORG, "--env", ENV, "--env", RESOURCE]).code(2);
+    assert_eq!(stdout(&two), "");
+    assert!(
+        stderr(&two).contains("--format env takes one environment, but 2 are selected"),
+        "{}",
+        stderr(&two)
+    );
 }
 
 #[tokio::test]
@@ -1303,7 +1460,8 @@ async fn imported_keys_bind_their_scope_and_report_status_without_secrets() {
         ENV,
     ];
     let imported = cli(dir.path(), &server)
-        .env_remove("VOLTAGE_API_KEY")
+        .env("VOLTAGE_ORGANIZATION_ID", RESOURCE)
+        .env("VOLTAGE_ENVIRONMENT_ID", RESOURCE)
         .args(import)
         .args(["--credential-store", "file"])
         .write_stdin("  imported-secret \n")
@@ -1313,12 +1471,14 @@ async fn imported_keys_bind_their_scope_and_report_status_without_secrets() {
         json_stdout(&imported)["data"],
         json!({"account":"staging-key","imported":true})
     );
+    // The flags name what the key is bound to, so the variables they override are no surprise.
+    assert_eq!(stderr(&imported), "");
     let settings = Settings::open(dir.path().to_path_buf()).unwrap();
     let account = &settings.config.accounts["staging-key"];
     assert_eq!(account.kind, AccountKind::ApiKey);
     assert_eq!(account.store, CredentialStore::File);
     assert_eq!(account.organization_id, Some(uuid(ORG)));
-    let Credential::ApiKey(key) = settings.read_credential("staging-key").unwrap() else {
+    let Credential::ApiKey(key) = saved_credential(&settings, "staging-key").unwrap() else {
         panic!("expected an API key");
     };
     assert_eq!(key.expose(), "imported-secret");
@@ -1349,7 +1509,7 @@ async fn imported_keys_bind_their_scope_and_report_status_without_secrets() {
         .code(2);
     assert_eq!(json_error(&login)["error"]["message"], in_use);
     let settings = Settings::open(dir.path().to_path_buf()).unwrap();
-    let Credential::ApiKey(key) = settings.read_credential("staging-key").unwrap() else {
+    let Credential::ApiKey(key) = saved_credential(&settings, "staging-key").unwrap() else {
         panic!("expected an API key");
     };
     assert_eq!(key.expose(), "imported-secret");
@@ -1721,12 +1881,12 @@ async fn logout_retains_credentials_on_revocation_failure_and_local_is_explicit(
         .args(["logout", "--account", LOGIN_NAME])
         .assert()
         .code(3);
-    assert!(settings.read_credential(LOGIN_NAME).is_ok());
+    assert!(saved_credential(&settings, LOGIN_NAME).is_some());
     cli(dir.path(), &server)
         .args(["logout", "--account", LOGIN_NAME, "--local"])
         .assert()
         .success();
-    assert!(settings.read_credential(LOGIN_NAME).is_err());
+    assert!(saved_credential(&settings, LOGIN_NAME).is_none());
 }
 
 /// A device login that is approved at once and signs in as `user_id`.
@@ -2232,6 +2392,18 @@ fn local_modes(pty: &std::fs::File) -> libc::tcflag_t {
     unsafe { modes.assume_init() }.c_lflag
 }
 
+/// The bytes waiting in a terminal's input queue, or `None` if the terminal cannot be asked.
+/// In canonical mode Linux counts only complete lines, so a test that checks this should end
+/// its input with a newline.
+#[cfg(unix)]
+fn queued_input(pty: &std::fs::File) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+    let mut queued: libc::c_int = 0;
+    // SAFETY: the descriptor is open, and FIONREAD writes one int to the pointer.
+    let asked = unsafe { libc::ioctl(pty.as_raw_fd(), libc::FIONREAD as _, &mut queued) };
+    (asked == 0).then(|| usize::try_from(queued).unwrap())
+}
+
 /// How a test delivers Ctrl-C to a child on a pseudo-terminal.
 #[cfg(unix)]
 #[derive(Clone, Copy)]
@@ -2352,6 +2524,91 @@ async fn typed_ctrl_c_at_the_hidden_key_prompt_reports_an_interruption() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hidden_key_prompt_saves_the_edited_key_without_showing_it() {
+    let (server, dir) = fixture().await;
+    let import = [
+        "auth",
+        "import-key",
+        "--account",
+        "k",
+        "--org",
+        ORG,
+        "--env",
+        ENV,
+        "--credential-store",
+        "file",
+    ];
+    // Ctrl-U clears the first attempt, and Backspace removes the X.
+    let keys = b"wrong\x15hidden-secX\x7fret\r";
+    let run = on_a_terminal(
+        dir.path(),
+        &server,
+        &import,
+        &[("Environment API key:", keys)],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.shown);
+    assert_eq!(run.modes.0, run.modes.1);
+    assert!(!run.shown.contains("hidden"), "{}", run.shown);
+    let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+    let Credential::ApiKey(key) = settings.read_credential("k").unwrap() else {
+        panic!("expected an API key");
+    };
+    assert_eq!(key.expose(), "hidden-secret");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hidden_key_prompt_refuses_a_key_over_its_limit_and_saves_nothing() {
+    // A paste far over the limit, ending in a newline, as from a file pasted by mistake. The
+    // read stops at the limit; the rest must not be left for the shell to run.
+    static TOO_LONG: [u8; 3001] = {
+        let mut paste = [b'k'; 3001];
+        paste[3000] = b'\r';
+        paste
+    };
+    let (server, dir) = fixture().await;
+    let import = [
+        "auth",
+        "import-key",
+        "--account",
+        "k",
+        "--org",
+        ORG,
+        "--env",
+        ENV,
+        "--credential-store",
+        "file",
+    ];
+    let run = on_a_terminal(
+        dir.path(),
+        &server,
+        &import,
+        &[("Environment API key:", &TOO_LONG)],
+    )
+    .await;
+    assert_eq!(run.code, Some(2), "{}", run.shown);
+    assert!(
+        run.shown.contains("The secret is longer than 1000 bytes"),
+        "{}",
+        run.shown
+    );
+    assert_eq!(run.modes.0, run.modes.1);
+    assert!(!run.shown.contains("kkkk"), "{}", run.shown);
+    // macOS revokes the terminal when the command, its session leader here, exits.
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            run.pending,
+            Some(0),
+            "the rest of the paste reached the shell"
+        );
+    }
+    let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+    assert!(settings.read_credential("k").is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupt_during_a_refresh_says_the_login_may_need_renewal() {
     let (server, dir) = fixture().await;
     seeded_login(dir.path(), &server, true);
@@ -2415,7 +2672,7 @@ async fn interrupt_during_a_logout_revoke_points_to_a_local_logout() {
             .contains("--local")
     );
     // The saved login is still there for the local logout the hint suggests.
-    assert!(settings.read_credential(LOGIN_NAME).is_ok());
+    assert!(saved_credential(&settings, LOGIN_NAME).is_some());
     server.verify().await;
 }
 
@@ -4193,6 +4450,49 @@ async fn cursor_pagination_is_the_default_and_carries_filters_across_pages() {
     server.verify().await;
 }
 
+/// `accepted` is a contract status (merged backend #2489), so `--statuses` takes it, once or
+/// repeated, and the help names it.
+#[tokio::test]
+async fn payments_list_filters_on_the_accepted_status() {
+    let (server, dir) = fixture().await;
+    server
+        .register(route("GET", payments_path()).respond_with(ok(
+            json!({"items": [], "offset": 0, "limit": 10, "total": 0}),
+        )))
+        .await;
+    for statuses in [&["accepted"][..], &["accepted", "completed"][..]] {
+        let mut command = cli(dir.path(), &server);
+        command.args(["payments", "list", "--org", ORG, "--env", ENV]);
+        for status in statuses {
+            command.args(["--statuses", status]);
+        }
+        command.assert().success();
+        let received = server.received_requests().await.unwrap();
+        let query: Vec<_> = received
+            .last()
+            .unwrap()
+            .url
+            .query_pairs()
+            .filter(|(name, _)| name == "statuses[]")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+        assert_eq!(query, *statuses);
+    }
+    for command in [["payments", "list"], ["payments", "summary"]] {
+        let help = cli(dir.path(), &server)
+            .args(command)
+            .arg("--help")
+            .assert()
+            .success();
+        assert!(stdout(&help).contains("accepted"), "{command:?}");
+    }
+    let bad = cli(dir.path(), &server)
+        .args(["payments", "list", "--statuses", "bogus"])
+        .assert()
+        .code(2);
+    assert!(stderr(&bad).contains("accepted"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn payment_check_filter_is_optional_and_survives_cursor_pages() {
     for value in [None, Some("true"), Some("false")] {
@@ -4951,6 +5251,10 @@ async fn discovery_with_an_api_key_says_which_key_was_used() {
     for (args, command) in [
         (&["organizations", "list"][..], "organizations list"),
         (
+            &["organizations", "get", "--org", ORG][..],
+            "organizations get",
+        ),
+        (
             &["environments", "list", "--org", ORG][..],
             "environments list",
         ),
@@ -5178,6 +5482,10 @@ struct TerminalRun {
     modes: (libc::tcflag_t, libc::tcflag_t),
     shown: String,
     stdout: String,
+    /// Bytes still waiting in the terminal's input queue after the command exited, which the
+    /// shell would read as typed input. `None` where the terminal cannot be asked once the
+    /// command has exited: macOS revokes it when its session leader exits.
+    pending: Option<usize>,
 }
 
 /// Run a command with stdin and stderr on a pseudo-terminal and stdout piped. For each step,
@@ -5215,6 +5523,7 @@ async fn on_a_terminal_with(
     let (mut controller, terminal) = open_pty();
     let observer = controller.try_clone().unwrap();
     let before = local_modes(&observer);
+    let input_queue = terminal.try_clone().unwrap();
     let mut command = human_process_at(dir, &server.uri());
     // A UTF-8 color terminal, whatever the test runner's own, so symbols are predictable.
     command
@@ -5285,6 +5594,8 @@ async fn on_a_terminal_with(
     )
     .await;
     let after = local_modes(&observer);
+    let pending = queued_input(&input_queue);
+    drop(input_queue);
     drop(command);
     let shown = tokio::time::timeout(Duration::from_secs(5), drain)
         .await
@@ -5295,6 +5606,7 @@ async fn on_a_terminal_with(
         modes: (before, after),
         shown,
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        pending,
     }
 }
 
@@ -5752,6 +6064,194 @@ async fn a_failed_wallet_listing_or_two_environments_end_the_pick_with_their_own
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_read_without_its_id_picks_the_wallet_and_a_change_still_names_it() {
+    let (server, dir) = fixture().await;
+    // Listed once for the pick and once for Esc; nothing else lists wallets.
+    respond(
+        &server,
+        route("GET", wallets_path(ORG)),
+        ok(json!([{"id": RESOURCE, "name": "ops"}, {"id": WALLET, "name": "Payroll"}])),
+        2,
+    )
+    .await;
+    respond_once(
+        &server,
+        route("GET", format!("{}/{WALLET}", wallets_path(ORG))),
+        ok(json!({"id": WALLET, "name": "Payroll"})),
+    )
+    .await;
+    let get = ["wallets", "get", "--org", ORG, "--output", "table"];
+
+    // The picked wallet is read and shown, and the flag that names it is suggested.
+    let picked = on_a_terminal(dir.path(), &server, &get, &[("Wallet:", b"Payroll\r")]).await;
+    assert_eq!(picked.code, Some(0), "{}", picked.shown);
+    assert!(picked.stdout.contains(WALLET), "{}", picked.stdout);
+    assert!(
+        picked
+            .shown
+            .contains(&format!("Next time, pass --wallet {WALLET}")),
+        "{}",
+        picked.shown
+    );
+    assert_eq!(picked.modes.0, picked.modes.1);
+
+    // Esc leaves the read without a wallet, and it stops as it did before the picker.
+    let escaped = on_a_terminal(dir.path(), &server, &get, &[("Wallet:", b"\x1b")]).await;
+    assert_eq!(escaped.code, Some(2), "{}", escaped.shown);
+    assert!(
+        escaped.shown.contains("wallets get needs a wallet ID"),
+        "{}",
+        escaped.shown
+    );
+
+    // JSON output, --no-input, and a change never ask, and stop before any request.
+    let delete = ["wallets", "delete", "--org", ORG, "--output", "table"];
+    for (args, extra) in [(&get, "--json"), (&get, "--no-input"), (&delete, "--quiet")] {
+        let mut args = args.to_vec();
+        args.push(extra);
+        let run = on_a_terminal(dir.path(), &server, &args, &[]).await;
+        assert_eq!(run.code, Some(2), "{args:?}: {}", run.shown);
+        assert!(run.shown.contains("needs a wallet ID"), "{args:?}");
+        assert!(!run.shown.contains("Wallet:"), "{args:?}");
+    }
+    // Off a terminal, the error is the same.
+    let result = cli(dir.path(), &server)
+        .args(["wallets", "ledger", "list", "--org", ORG])
+        .assert()
+        .code(2);
+    assert_eq!(
+        json_error(&result)["error"]["message"],
+        "wallets ledger list needs a wallet ID"
+    );
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn organizations_and_environments_get_pick_the_one_to_show_on_a_terminal() {
+    let auth = MockServer::start().await;
+    let (api, dir) = fixture().await;
+    seeded_login(dir.path(), &auth, false);
+    let organizations = json!({"organizations": [
+        {"id": ORG, "name": "Acme"}, {"id": OTHER_ORG, "name": "Beta"}
+    ]});
+    // Listed for the pick, then again to show the picked one.
+    respond(&auth, route("GET", "/users/current"), ok(organizations), 2).await;
+    let args = [
+        "organizations",
+        "get",
+        "--account",
+        LOGIN_NAME,
+        "--output",
+        "table",
+    ];
+    let run = on_a_terminal(dir.path(), &api, &args, &[("Organization:", b"Beta\r")]).await;
+    assert_eq!(run.code, Some(0), "{}", run.shown);
+    assert!(run.stdout.contains(OTHER_ORG), "{}", run.stdout);
+    assert!(!run.stdout.contains(ORG), "{}", run.stdout);
+    assert!(
+        run.shown
+            .contains(&format!("Next time, pass --org {OTHER_ORG}")),
+        "{}",
+        run.shown
+    );
+    auth.verify().await;
+
+    // An environment is picked within the organization the flag names.
+    let auth = MockServer::start().await;
+    seeded_login(dir.path(), &auth, false);
+    organization_exchange(&auth, LOGIN_ACCESS, ORG, "picker-access", 2).await;
+    respond(
+        &auth,
+        route("GET", format!("/organizations/{ORG}/environments")),
+        ok(json!([{"id": ENV, "name": "prod"}, {"id": RESOURCE, "name": "staging"}])),
+        2,
+    )
+    .await;
+    let args = [
+        "environments",
+        "get",
+        "--account",
+        LOGIN_NAME,
+        "--org",
+        ORG,
+        "--output",
+        "table",
+    ];
+    let run = on_a_terminal(dir.path(), &api, &args, &[("Environment:", b"staging\r")]).await;
+    assert_eq!(run.code, Some(0), "{}", run.shown);
+    assert!(run.stdout.contains(RESOURCE), "{}", run.stdout);
+    assert!(!run.stdout.contains(ENV), "{}", run.stdout);
+    assert!(!run.shown.contains("Organization:"), "{}", run.shown);
+    auth.verify().await;
+
+    // JSON output never asks, and reports the missing scope before any request.
+    let mut json = args.to_vec();
+    json.truncate(4);
+    json.push("--json");
+    let run = on_a_terminal(dir.path(), &api, &json, &[]).await;
+    assert_eq!(run.code, Some(2), "{}", run.shown);
+    assert!(
+        run.shown.contains("Exactly one --env is required"),
+        "{}",
+        run.shown
+    );
+    assert!(!run.shown.contains("Environment:"), "{}", run.shown);
+    assert_eq!(auth.received_requests().await.unwrap().len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn organizations_get_shows_the_selected_organization_and_never_asks_a_script() {
+    let auth = MockServer::start().await;
+    let (api, dir) = fixture().await;
+    seeded_login(dir.path(), &auth, false);
+    // The second ID is in capitals; it names the same organization as its lowercase form.
+    let organizations = json!({"organizations": [
+        {"id": ORG, "name": "Acme"},
+        {"id": "ABCDEFAB-ABCD-4BCD-8BCD-ABCDEFABCDEF", "name": "Beta"}
+    ]});
+    respond(&auth, route("GET", "/users/current"), ok(organizations), 3).await;
+    let get = |org: &str| {
+        cli(dir.path(), &api)
+            .args([
+                "organizations",
+                "get",
+                "--account",
+                LOGIN_NAME,
+                "--org",
+                org,
+            ])
+            .assert()
+    };
+    let shown = get(ORG).success();
+    let shown: Value = serde_json::from_slice(&shown.get_output().stdout).unwrap();
+    assert_eq!(shown["data"], json!({"id": ORG, "name": "Acme"}));
+    let shown = get("abcdefab-abcd-4bcd-8bcd-abcdefabcdef").success();
+    let shown: Value = serde_json::from_slice(&shown.get_output().stdout).unwrap();
+    assert_eq!(shown["data"]["name"], "Beta");
+
+    let result = get(RESOURCE).code(2);
+    let error = json_error(&result);
+    assert_eq!(
+        error["error"]["message"],
+        format!("Organization {RESOURCE} is not visible to this login")
+    );
+    assert_eq!(
+        error["error"]["hint"],
+        "`voltage organizations list` shows the ones it can see."
+    );
+
+    // Without an organization, a script gets the missing scope error and no request.
+    let result = cli(dir.path(), &api)
+        .args(["organizations", "get", "--account", LOGIN_NAME])
+        .assert()
+        .code(2);
+    assert_eq!(json_error(&result)["error"]["message"], "--org is required");
+    auth.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_signal_at_the_picker_restores_the_terminal() {
     let (server, dir) = fixture().await;
     Mock::given(method("GET"))
@@ -5953,9 +6453,26 @@ async fn fully_on_a_terminal_ending(
     server: &MockServer,
     args: &[&str],
 ) -> (Option<i32>, String) {
+    on_one_terminal(dir, server, args, false).await
+}
+
+/// Run a command with stdout and stderr on one pseudo-terminal, and stdin on it too when
+/// `stdin_too`, else empty: its exit code and what it showed.
+#[cfg(unix)]
+async fn on_one_terminal(
+    dir: &Path,
+    server: &MockServer,
+    args: &[&str],
+    stdin_too: bool,
+) -> (Option<i32>, String) {
     use std::io::Read;
     use std::process::Stdio;
     let (mut controller, terminal) = open_pty();
+    let stdin = if stdin_too {
+        Stdio::from(terminal.try_clone().unwrap())
+    } else {
+        Stdio::null()
+    };
     // A UTF-8 color terminal, whatever the test runner's own, as `on_a_terminal` pins it.
     let child = human_process_at(dir, &server.uri())
         .env("TERM", "xterm-256color")
@@ -5965,7 +6482,7 @@ async fn fully_on_a_terminal_ending(
         .env_remove("VOLTAGE_SPINNER")
         .env("COLUMNS", "200")
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::from(terminal.try_clone().unwrap()))
         .stderr(Stdio::from(terminal))
         .spawn()
@@ -5986,6 +6503,75 @@ async fn fully_on_a_terminal_ending(
     .await;
     let shown = strip_styles(&String::from_utf8_lossy(&reader.await.unwrap()));
     (output.status.code(), shown)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn feedback_on_a_terminal_prints_the_search_and_issue_links() {
+    let (server, dir) = fixture().await;
+    let wallet = "6f1c2a9e-1b2d-4c3e-8f40-0a1b2c3d4e5f";
+    // A person at a terminal; `--no-browser` keeps the browser closed, so the issue link is
+    // printed.
+    let (code, shown) = on_one_terminal(
+        dir.path(),
+        &server,
+        &[
+            "feedback",
+            "--no-browser",
+            "--title",
+            "Broken",
+            "--",
+            "wallets",
+            "get",
+            wallet,
+        ],
+        true,
+    )
+    .await;
+    assert_eq!(code, Some(0), "{shown}");
+    // A person's report leaves the agent box unchecked.
+    assert!(
+        shown.contains("-+%5B+%5D+An+AI+agent+wrote+this+report"),
+        "{shown}"
+    );
+    // Each link is an OSC 8 hyperlink, so the URL follows the label inside its escape.
+    let search = shown.find("Search existing issues first: ").expect(&shown);
+    let file = shown.find("File the issue: ").expect(&shown);
+    assert!(
+        shown[search..file].contains("https://github.com/voltagecloud/voltage-cli/issues?q="),
+        "{shown}"
+    );
+    assert!(
+        shown[file..]
+            .contains("https://github.com/voltagecloud/voltage-cli/issues/new?title=Broken&body="),
+        "{shown}"
+    );
+    assert!(search < file, "{shown}");
+    assert!(!shown.contains(wallet), "{shown}");
+    assert!(!shown.contains("\"reporter\""), "{shown}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn feedback_that_cannot_ask_shows_the_agent_report_rather_than_the_links() {
+    let (server, dir) = fixture().await;
+    // With `--no-input`, or with stdin piped, nobody can be asked, so this is an agent's or a
+    // script's report: its fields, marked as an agent's, and no links for a person.
+    for (args, stdin_too) in [
+        (&["feedback", "--no-input", "--title", "Broken"][..], true),
+        (&["feedback", "--title", "Broken"][..], false),
+    ] {
+        let (code, shown) = on_one_terminal(dir.path(), &server, args, stdin_too).await;
+        assert_eq!(code, Some(0), "{shown}");
+        assert!(!shown.contains("File the issue: "), "{shown}");
+        assert!(!shown.contains("Search existing issues first: "), "{shown}");
+        assert!(shown.contains("agent"), "{shown}");
+        assert!(
+            shown.contains("- [x] An AI agent wrote this report")
+                || shown.contains("-+%5Bx%5D+An+AI+agent+wrote+this+report"),
+            "{shown}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -6994,6 +7580,7 @@ const EXAMPLE_INVOICE: &str = "lntbs10n1p4ft36app509h8j7cecenwaktcsrshu6cx4xscza
 fn placeholder(word: &str) -> &str {
     match word {
         "BOLT11_INVOICE" => EXAMPLE_INVOICE,
+        "PAYMENT_HASH" => "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "BITCOIN_ADDRESS" => "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
         id if id.ends_with("_ID") && id.chars().all(|c| c.is_ascii_uppercase() || c == '_') => {
             RESOURCE
@@ -7004,14 +7591,15 @@ fn placeholder(word: &str) -> &str {
 
 /// Request bodies for the files the documented and help `--data` examples name, just
 /// complete enough for local validation. A new `@FILE` in an example needs a body here.
-fn data_stubs() -> [(&'static str, Value); 8] {
+fn data_stubs() -> [(&'static str, Value); 9] {
     [
         (
             "payment.json",
             json!({"id": RESOURCE, "wallet_id": WALLET, "currency": "btc", "type": "bolt11",
                    "data": {"payment_request": EXAMPLE_INVOICE}}),
         ),
-        ("policies.json", json!({})),
+        ("policies.json", json!({"max_active_hold_invoices":80})),
+        ("preference.json", json!({"enabled":false})),
         (
             "test-delivery.json",
             json!({"delivery_id": RESOURCE, "payload": {"type": "test",
@@ -7066,9 +7654,16 @@ async fn assert_changes_describe_offline(examples: Vec<String>, minimum: usize) 
     let changes: Vec<String> = examples
         .into_iter()
         .filter(|example| example.split_whitespace().any(|word| word == "--execute"))
+        // Hold preimage files are refused where private files cannot be guaranteed.
+        .filter(|example| cfg!(unix) || !example.contains("--preimage-file"))
         .collect();
     assert!(changes.len() >= minimum, "{changes:?}");
     for example in &changes {
+        // A hold example names a preimage file, which exists only while it runs.
+        let preimage = dir.path().join("hold-1.preimage");
+        if example.contains("--preimage-file") {
+            write_preimage(&preimage);
+        }
         let args = example
             .split_whitespace()
             .skip(1)
@@ -7096,10 +7691,25 @@ async fn assert_changes_describe_offline(examples: Vec<String>, minimum: usize) 
         );
         let body: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(body["outcome"], "dry_run", "{example}");
+        let _ = std::fs::remove_file(&preimage);
     }
     // No `--output-file`, journal, or other file appears.
     assert_eq!(file_names(dir.path()), before);
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// A synthetic preimage file: 32 bytes of 0x01 as 64 hex digits, readable only by its owner.
+fn write_preimage(path: &Path) {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .unwrap()
+        .write_all(format!("{}\n", "01".repeat(32)).as_bytes())
+        .unwrap();
 }
 
 /// The lines of the section of `help` under `heading`, up to the next blank line.
@@ -7153,6 +7763,39 @@ fn help_examples(dir: &Path) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn documented_changes_describe_themselves_offline() {
     assert_changes_describe_offline(examples::doc_examples(), 19).await;
+}
+
+/// The hold example needs a preimage file, so the help makes the offline step that creates
+/// it come first and runs both on the profile that the settle example uses.
+#[test]
+fn receive_help_creates_the_preimage_file_right_before_the_hold_example() {
+    let dir = private_tempdir();
+    let output = human_process_at(dir.path(), "http://127.0.0.1:9")
+        .args(["payments", "receive", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let step = "voltage payments generate-preimage --output-file hold-1.preimage --execute";
+    let hold = "voltage payments receive --profile staging --wallet WALLET_ID --currency btc --kind bolt11hold --preimage-file hold-1.preimage";
+    let lines: Vec<&str> = help.lines().map(str::trim).collect();
+    let at = |prefix: &str| lines.iter().position(|line| line.starts_with(prefix));
+    let (step_at, hold_at) = (
+        at(step).expect("generate step"),
+        at(hold).expect("hold example"),
+    );
+    // Only the step's own comment sits between the two commands.
+    assert_eq!(hold_at, step_at + 2, "{help}");
+    assert!(lines[step_at + 1].starts_with('#'), "{help}");
+    let settle = human_process_at(dir.path(), "http://127.0.0.1:9")
+        .args(["payments", "settle", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(settle.stdout)
+            .unwrap()
+            .contains("settle PAYMENT_ID --profile staging")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -7979,4 +8622,966 @@ async fn profiles_create_refuses_a_name_already_saved() {
     create().success();
     let error = json_error(&create().code(2));
     assert_eq!(error["error"]["message"], "Profile prod already exists");
+}
+
+#[tokio::test]
+async fn hold_invoice_uses_hash_and_waits_for_the_invoice() {
+    let (server, dir) = fixture().await;
+    let hash = "ab".repeat(32);
+    let expected = json!({"id":RESOURCE, "wallet_id":WALLET, "payment_kind":"bolt11hold",
+        "payment_hash":hash, "amount":{"currency":"btc","amount":100_000}, "expiration":7200});
+    respond_once(
+        &server,
+        route("POST", payments_path()).and(body_json(expected)),
+        accepted(),
+    )
+    .await;
+    respond_once(
+        &server,
+        route("GET", payment_path()),
+        ok(json!({
+            "id": RESOURCE, "type":"bolt11hold","status":"receiving","direction":"receive",
+            "data":{"payment_request":EXAMPLE_INVOICE,"payment_hash":hash}
+        })),
+    )
+    .await;
+    let result = cli(dir.path(), &server)
+        .args([
+            "payments",
+            "receive",
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--wallet",
+            WALLET,
+            "--id",
+            RESOURCE,
+            "--currency",
+            "btc",
+            "--kind",
+            "bolt11hold",
+            "--payment-hash",
+            &hash,
+            "--amount",
+            "100",
+            "--unit",
+            "sats",
+            "--expiration",
+            "7200",
+            "--wait",
+            "ready",
+        ])
+        .assert()
+        .success();
+    assert!(stdout(&result).contains(EXAMPLE_INVOICE));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn update_hold_limit_sets_and_resets_only_the_wallet_override() {
+    let (server, dir) = fixture().await;
+    let path = format!("/organizations/{ORG}/wallets/{WALLET}/policies");
+    for limit in [json!(80), json!(50_000), json!(u32::MAX), json!(null)] {
+        let body = json!({"max_active_hold_invoices":limit});
+        respond_once(
+            &server,
+            route("PATCH", path.clone()).and(body_json(body.clone())),
+            accepted(),
+        )
+        .await;
+        cli(dir.path(), &server)
+            .args([
+                "wallets", "policies", "update", WALLET, "--org", ORG, "--data", "-",
+            ])
+            .write_stdin(body.to_string())
+            .assert()
+            .success();
+    }
+    server.verify().await;
+}
+
+/// The organization and environment flags most payment tests pass.
+const SCOPE: [&str; 4] = ["--org", ORG, "--env", ENV];
+
+/// A private directory for preimage files, which the CLI only trusts when it is closed to
+/// other users' writes.
+#[cfg(unix)]
+fn preimage_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// `payments receive` for 1,000 sats with the flags every hold test shares, plus `extra`.
+#[cfg(unix)]
+fn hold_receive(dir: &Path, server: &MockServer, extra: &[&str]) -> Command {
+    let mut command = cli(dir, server);
+    command
+        .args([
+            "payments",
+            "receive",
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--wallet",
+            WALLET,
+            "--currency",
+            "btc",
+            "--amount",
+            "1000",
+            "--unit",
+            "sats",
+        ])
+        .args(extra);
+    command
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn generate_preimage_previews_then_writes_a_private_file_and_shows_only_its_hash() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let path = files.path().join("hold-1.preimage");
+    let path_text = path.to_str().unwrap();
+    let args = ["payments", "generate-preimage", "--output-file", path_text];
+    let preview = cli(dir.path(), &server)
+        .env_remove("VOLTAGE_EXECUTE")
+        .args(args)
+        .assert()
+        .code(6);
+    assert_eq!(json_stdout(&preview)["outcome"], "dry_run");
+    assert!(!path.exists());
+    let created = cli(dir.path(), &server)
+        .args(args)
+        .arg("--execute")
+        .assert()
+        .success();
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let preimage = file.trim_end();
+    assert_eq!(preimage.len(), 64);
+    let hash = hex::encode(Sha256::digest(hex::decode(preimage).unwrap()));
+    let result = json_stdout(&created);
+    assert_eq!(result["data"]["payment_hash"], hash);
+    assert!(!stdout(&created).contains(preimage));
+    assert!(!stderr(&created).contains(preimage));
+    // A second run never overwrites the first file.
+    let again = cli(dir.path(), &server)
+        .args(args)
+        .arg("--execute")
+        .assert()
+        .code(2);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+    assert!(!stdout(&again).contains(preimage) && !stderr(&again).contains(preimage));
+    // Offline: no credential, scope, or request is involved.
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn generate_preimage_refuses_an_unsafe_path_without_writing() {
+    use std::os::unix::fs::PermissionsExt;
+    let (server, dir) = fixture().await;
+    let missing = cli(dir.path(), &server)
+        .args(["payments", "generate-preimage", "--execute"])
+        .assert()
+        .code(2);
+    assert!(stderr(&missing).contains("--output-file"));
+    let files = preimage_dir();
+    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let path = files.path().join("hold-1.preimage");
+    for execute in [false, true] {
+        let mut command = cli(dir.path(), &server);
+        command
+            .env_remove("VOLTAGE_EXECUTE")
+            .args(["payments", "generate-preimage", "--output-file"])
+            .arg(&path);
+        if execute {
+            command.arg("--execute");
+        }
+        command.assert().code(2);
+    }
+    assert!(!path.exists());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hold_receive_sends_only_the_hash_of_the_preimage_file() {
+    use sha2::{Digest, Sha256};
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let path = files.path().join("hold-1.preimage");
+    write_preimage(&path);
+    let preimage = "01".repeat(32);
+    let hash = hex::encode(Sha256::digest(hex::decode(&preimage).unwrap()));
+    let expected = json!({"id":RESOURCE, "wallet_id":WALLET, "payment_kind":"bolt11hold",
+        "payment_hash":hash, "amount":{"currency":"btc","amount":1_000_000}});
+    let args = ["--id", RESOURCE, "--kind", "bolt11hold", "--preimage-file"];
+    let preview = hold_receive(dir.path(), &server, &args)
+        .arg(&path)
+        .env_remove("VOLTAGE_EXECUTE")
+        .assert()
+        .code(6);
+    assert_eq!(json_stdout(&preview)["data"]["body"]["payment_hash"], hash);
+    assert!(!stdout(&preview).contains(&preimage));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    respond_once(
+        &server,
+        route("POST", payments_path()).and(body_json(expected)),
+        accepted(),
+    )
+    .await;
+    let sent = hold_receive(dir.path(), &server, &args)
+        .arg(&path)
+        .arg("--execute")
+        .assert()
+        .success();
+    assert!(!stdout(&sent).contains(&preimage) && !stderr(&sent).contains(&preimage));
+    server.verify().await;
+    for request in server.received_requests().await.unwrap() {
+        assert!(!String::from_utf8_lossy(&request.body).contains(&preimage));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hold_receive_rejects_a_bad_preimage_file_before_any_request() {
+    use std::os::unix::fs::PermissionsExt;
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let open = files.path().join("open.preimage");
+    write_preimage(&open);
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let bad = files.path().join("bad.preimage");
+    std::fs::write(&bad, "not-a-preimage-but-secret\n").unwrap();
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let good = files.path().join("good.preimage");
+    write_preimage(&good);
+    let receive = |file: &Path, extra: &[&str]| {
+        let mut command = hold_receive(dir.path(), &server, extra);
+        command.args(["--execute", "--preimage-file"]).arg(file);
+        command.assert()
+    };
+    for file in [&open, &bad, &files.path().join("absent")] {
+        let result = receive(file, &["--kind", "bolt11hold"]).code(2);
+        assert!(!stderr(&result).contains("secret"));
+    }
+    receive(&good, &["--kind", "bolt11"]).code(2);
+    receive(
+        &good,
+        &["--kind", "bolt11hold", "--payment-hash", &"ab".repeat(32)],
+    )
+    .code(2);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_preimage_file_backs_one_invoice_and_a_retry_of_that_invoice_is_allowed() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let path = files.path().join("hold-1.preimage");
+    write_preimage(&path);
+    server
+        .register(route("POST", payments_path()).respond_with(accepted()))
+        .await;
+    let receive = |id: &str| {
+        let mut command = hold_receive(
+            dir.path(),
+            &server,
+            &["--kind", "bolt11hold", "--execute", "--id", id],
+        );
+        command.arg("--preimage-file").arg(&path);
+        command.assert()
+    };
+    receive(RESOURCE).success();
+    // The same payment may be resubmitted, as after an uncertain result.
+    receive(RESOURCE).success();
+    let other = receive("55555555-5555-4555-8555-555555555555").code(2);
+    assert!(stderr(&other).contains("must never be reused"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+/// A preimage file kept after a failed directory flush is not a basis for an invoice until
+/// its directory is confirmed on disk, and the secret is never printed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kept_preimage_file_is_not_used_until_its_directory_is_durable() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let path = files.path().join("hold-1.preimage");
+    let mode = |mode| std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(mode));
+    server
+        .register(route("POST", payments_path()).respond_with(accepted()))
+        .await;
+    // Writable and searchable but not openable: the file is created, its directory cannot
+    // be flushed.
+    mode(0o300).unwrap();
+    let generated = cli(dir.path(), &server)
+        .args([
+            "payments",
+            "generate-preimage",
+            "--execute",
+            "--output-file",
+        ])
+        .arg(&path)
+        .assert()
+        .code(2);
+    assert!(stderr(&generated).contains("Cannot flush"));
+    let receive = || {
+        let mut command = hold_receive(
+            dir.path(),
+            &server,
+            &["--kind", "bolt11hold", "--execute", "--id", RESOURCE],
+        );
+        command.arg("--preimage-file").arg(&path);
+        command.assert()
+    };
+    let refused = receive().code(2);
+    assert!(stderr(&refused).contains("Cannot flush"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    mode(0o700).unwrap();
+    let secret = std::fs::read_to_string(&path).unwrap();
+    for output in [stdout(&generated), stderr(&generated), stderr(&refused)] {
+        assert!(!output.contains(secret.trim()));
+    }
+    receive().success();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+// Hold settlement and cancellation
+
+const HOLD_PUBLIC_KEY: &str = include_str!("support/hold-key.pub.b64");
+const HOLD_PRIVATE_KEY: &str = include_str!("support/hold-key.pkcs8.hex");
+
+const KEY_ID: &str = "66666666-6666-4666-8666-666666666666";
+
+/// `seconds` since the epoch as `YYYY-MM-DDTHH:MM:SSZ`, the form the API signs.
+fn rfc3339(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Civil date from a day count (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// A synthetic accepted hold for the preimage of 32 bytes of 0x01, expiring in an hour.
+struct Hold {
+    expires_at: u64,
+    hash: String,
+}
+
+impl Hold {
+    fn new() -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            expires_at: unix_now() + 3600,
+            hash: hex::encode(Sha256::digest([1u8; 32])),
+        }
+    }
+
+    fn payment(&self) -> Value {
+        json!({"id": RESOURCE, "organization_id": ORG, "environment_id": ENV, "wallet_id": WALLET,
+            "type": "bolt11hold", "direction": "receive", "status": "accepted",
+            "data": {"payment_hash": self.hash, "expires_at": rfc3339(self.expires_at),
+                "settlement_key": {"key_id": KEY_ID, "key_spec": "rsa_3072_spki",
+                    "purpose": "decryption", "envelope_format": "jwe_compact_v1",
+                    "envelope_version": 1, "public_key": HOLD_PUBLIC_KEY}}})
+    }
+}
+
+fn settle_path() -> String {
+    format!("{}/settle", payment_path())
+}
+
+/// `payments settle` with the flags a real run needs, against `server`.
+fn settle(dir: &Path, server: &MockServer, preimage: &Path, execute: bool) -> Assert {
+    let mut command = cli(dir, server);
+    command
+        .env_remove("VOLTAGE_EXECUTE")
+        .args(["payments", "settle", RESOURCE, "--org", ORG, "--env", ENV])
+        .args(["--preimage-file"])
+        .arg(preimage);
+    if execute {
+        command.arg("--execute");
+    }
+    command.assert()
+}
+
+async fn mount_hold(server: &MockServer, payment: Value) {
+    server
+        .register(
+            route("GET", payment_path())
+                .and(header("x-api-key", ACCOUNT_KEY))
+                .respond_with(ok(payment)),
+        )
+        .await;
+}
+
+async fn posted(server: &MockServer, suffix: &str) -> Vec<wiremock::Request> {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST" && request.url.path().ends_with(suffix))
+        .collect()
+}
+
+/// No output, request, or file the command produced may contain the preimage's hex.
+fn assert_no_preimage(results: &[&Assert], config: &Path, requests: &[wiremock::Request]) {
+    let preimage = "01".repeat(32);
+    for result in results {
+        assert!(!stdout(result).contains(&preimage) && !stderr(result).contains(&preimage));
+    }
+    for request in requests {
+        assert!(!String::from_utf8_lossy(&request.body).contains(&preimage));
+    }
+    let mut pending = vec![config.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            match entry.file_type().unwrap().is_dir() {
+                true => pending.push(entry.path()),
+                false => assert!(
+                    !std::fs::read_to_string(entry.path())
+                        .unwrap_or_default()
+                        .contains(&preimage),
+                    "{}",
+                    entry.path().display()
+                ),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn payment_wait_reports_acceptance_or_the_actual_terminal_status() {
+    for (target, kind, initial, last) in [
+        ("accepted", "bolt11hold", "receiving", "accepted"),
+        ("completed", "bolt11hold", "accepted", "completed"),
+        ("accepted", "bolt11", "receiving", "completed"),
+        ("accepted", "bolt11hold", "receiving", "failed"),
+        ("accepted", "bolt11hold", "receiving", "expired"),
+    ] {
+        let (server, dir) = fixture().await;
+        let state = |status: &str| {
+            ok(json!({"id": RESOURCE, "direction":"receive", "type":kind, "status":status}))
+        };
+        respond(
+            &server,
+            route("GET", payment_path()).and(header("x-api-key", ACCOUNT_KEY)),
+            in_order(vec![state(initial), state(last)]),
+            2,
+        )
+        .await;
+        let result = cli(dir.path(), &server)
+            .args([
+                "payments",
+                "get",
+                RESOURCE,
+                "--wait",
+                target,
+                "--timeout",
+                "5",
+            ])
+            .args(SCOPE)
+            .assert();
+        if matches!(last, "failed" | "expired") {
+            let error = result.failure();
+            assert!(stderr(&error).contains(last), "{}", stderr(&error));
+        } else {
+            let output = json_stdout(&result.success());
+            assert_eq!(output["outcome"], last);
+            assert_eq!(output["data"]["status"], last);
+        }
+        server.verify().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settle_previews_offline_and_never_shows_the_payload_or_preimage() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let preview = settle(dir.path(), &server, &file, false).code(6);
+    let body = &json_stdout(&preview)["data"]["body"];
+    assert_eq!(body["payload"], "[OMITTED]");
+    assert!(body["id"].is_string());
+    assert_no_preimage(&[&preview], dir.path(), &[]);
+    assert!(!dir.path().join("settlements").exists());
+    assert!(server.received_requests().await.unwrap().is_empty());
+    // A bad file, a legacy flag, and a leftover --data all fail before any request.
+    std::fs::write(files.path().join("bad"), "short\n").unwrap();
+    settle(dir.path(), &server, &files.path().join("bad"), false).code(2);
+    let legacy = cli(dir.path(), &server)
+        .args([
+            "payments",
+            "settle",
+            RESOURCE,
+            "--accepted-delivery",
+            RESOURCE,
+        ])
+        .args(SCOPE)
+        .arg("--preimage-file")
+        .arg(&file)
+        .assert()
+        .code(2);
+    assert!(stderr(&legacy).contains("--accepted-delivery"));
+    cli(dir.path(), &server)
+        .args(["payments", "settle", RESOURCE, "--data", "-"])
+        .args(SCOPE)
+        .assert()
+        .code(2);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settle_verifies_then_sends_only_an_id_and_the_encrypted_payload() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let hold = Hold::new();
+    mount_hold(&server, hold.payment()).await;
+    respond_once(
+        &server,
+        route("POST", settle_path()).and(header("x-api-key", ACCOUNT_KEY)),
+        accepted(),
+    )
+    .await;
+    let sent = settle(dir.path(), &server, &file, true).success();
+    assert_eq!(json_stdout(&sent)["http_status"], 202);
+    let traffic = server.received_requests().await.unwrap();
+    assert_eq!(traffic.len(), 2);
+    assert_eq!(traffic[0].url.path(), payment_path());
+    assert_eq!(traffic[0].method.as_str(), "GET");
+    let requests = posted(&server, "/settle").await;
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        body.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["id", "payload"]
+    );
+    let plaintext = jose_rs::jwe::compact::decrypt(
+        &hex::decode(HOLD_PRIVATE_KEY).unwrap(),
+        body["payload"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&plaintext).unwrap(),
+        json!({"organization_id": ORG, "environment_id": ENV, "wallet_id": WALLET,
+            "payment_id": RESOURCE, "operation": "settle", "operation_id": body["id"],
+            "payment_hash": hold.hash, "key_id": KEY_ID, "operation_expires_at": hold.expires_at,
+            "preimage": "01".repeat(32)})
+    );
+    let kept =
+        std::fs::read_to_string(dir.path().join(format!("settlements/{RESOURCE}.json"))).unwrap();
+    assert!(kept.contains(body["payload"].as_str().unwrap()));
+    assert_no_preimage(&[&sent], dir.path(), &requests);
+    // Acceptance is proven by reading the payment alone: no webhook is read or required.
+    let all = server.received_requests().await.unwrap();
+    assert!(
+        all.iter()
+            .all(|request| !request.url.path().contains("webhook"))
+    );
+    assert_eq!(
+        all.iter()
+            .filter(|request| request.method.as_str() == "GET")
+            .count(),
+        1
+    );
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupt_during_settlement_preflight_does_not_submit() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold.key");
+    write_preimage(&file);
+    let (responder, arrived) =
+        announced(ok(Hold::new().payment()).set_delay(Duration::from_secs(10)));
+    respond_once(&server, route("GET", payment_path()), responder).await;
+    interrupt_in_flight(
+        dir.path(),
+        &server,
+        &arrived,
+        &[
+            "payments",
+            "settle",
+            RESOURCE,
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--preimage-file",
+            file.to_str().unwrap(),
+            "--execute",
+        ],
+    )
+    .await;
+    assert!(posted(&server, "/settle").await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unclear_result_is_retried_by_hand_with_identical_bytes() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let hold = Hold::new();
+    respond(
+        &server,
+        route("GET", payment_path()).and(header("x-api-key", ACCOUNT_KEY)),
+        in_order(vec![
+            ok(hold.payment()),
+            ok(hold.payment()),
+            ok(with(hold.payment(), "/wallet_id", json!(ORG))),
+            ok(with(
+                hold.payment(),
+                "/data/settlement_key/public_key",
+                json!("AAAA"),
+            )),
+            ok(with(
+                hold.payment(),
+                "/data/settlement_key/public_key",
+                json!("invalid"),
+            )),
+            ok(with(hold.payment(), "/status", json!("completed"))),
+        ]),
+        6,
+    )
+    .await;
+    let failing =
+        ResponseTemplate::new(503).set_body_json(json!({"error": {"type": "unavailable"}}));
+    respond(
+        &server,
+        route("POST", settle_path()).and(header("x-api-key", ACCOUNT_KEY)),
+        in_order(vec![failing, accepted()]),
+        2,
+    )
+    .await;
+    let failed = settle(dir.path(), &server, &file, true).failure();
+    let first = posted(&server, "/settle").await;
+    assert_eq!(
+        first.len(),
+        1,
+        "a failed settlement is never resubmitted on its own"
+    );
+    let retried = settle(dir.path(), &server, &file, true).success();
+    for _ in 0..3 {
+        let changed = settle(dir.path(), &server, &file, true).code(2);
+        assert!(stderr(&changed).contains("different terms"));
+    }
+    let completed = settle(dir.path(), &server, &file, true).code(2);
+    assert!(stderr(&completed).contains("status must be accepted"));
+    let both = posted(&server, "/settle").await;
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].body, both[1].body);
+    assert_no_preimage(&[&failed, &retried], dir.path(), &both);
+    server.verify().await;
+}
+
+/// A retained settlement for the same terms is reused only if it could be a request this CLI
+/// sealed: anything else is refused before any request, left byte for byte as it was, and the
+/// valid record still replays identically.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_retained_settlement_that_could_not_have_been_sealed_is_never_sent() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let hold = Hold::new();
+    mount_hold(&server, hold.payment()).await;
+    let failing =
+        ResponseTemplate::new(503).set_body_json(json!({"error": {"type": "unavailable"}}));
+    respond(
+        &server,
+        route("POST", settle_path()).and(header("x-api-key", ACCOUNT_KEY)),
+        in_order(vec![failing, accepted()]),
+        2,
+    )
+    .await;
+    settle(dir.path(), &server, &file, true).failure();
+    let record_path = dir.path().join(format!("settlements/{RESOURCE}.json"));
+    let good = std::fs::read_to_string(&record_path).unwrap();
+    let record: Value = serde_json::from_str(&good).unwrap();
+    let payload = record["payload"].as_str().unwrap();
+    let parts: Vec<&str> = payload.split('.').collect();
+    // The ciphertext length this CLI's claims serialize to: A256GCM keeps the plaintext length.
+    let sealed = jose_rs::base64url::decode(parts[3]).unwrap().len();
+    let encode = |bytes: &[u8]| jose_rs::base64url::encode(bytes);
+    let replaced = |index: usize, bytes: &[u8]| {
+        let mut parts = parts.clone();
+        let text = encode(bytes);
+        parts[index] = &text;
+        parts.join(".")
+    };
+    let header_of = |change: &dyn Fn(&mut Value)| {
+        let mut header: Value =
+            serde_json::from_slice(&jose_rs::base64url::decode(parts[0]).unwrap()).unwrap();
+        change(&mut header);
+        replaced(0, &serde_json::to_vec(&header).unwrap())
+    };
+    let malformed = [
+        "a.b.c.d.e".to_owned(),
+        "YQ.YQ.YQ.YQ.YQ".to_owned(),
+        header_of(&|h| h["kid"] = json!(ORG)),
+        header_of(&|h| h["alg"] = json!("RSA-OAEP")),
+        header_of(&|h| h["enc"] = json!("A128GCM")),
+        replaced(1, &[0; 383]),
+        replaced(2, &[0; 16]),
+        replaced(3, b""),
+        replaced(3, &[0]),
+        replaced(3, &vec![0; sealed - 1]),
+        replaced(3, &vec![0; sealed + 1]),
+        replaced(4, &[0; 15]),
+    ];
+    let journal = |dir: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir.join("requests"))
+            .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let journaled = journal(dir.path());
+    assert!(
+        !journaled.is_empty(),
+        "the failed first attempt was journaled"
+    );
+    for payload in malformed {
+        let mut bad = record.clone();
+        bad["payload"] = json!(payload);
+        let bad = serde_json::to_string(&bad).unwrap();
+        std::fs::write(&record_path, &bad).unwrap();
+        let refused = settle(dir.path(), &server, &file, true).code(2);
+        assert!(stderr(&refused).contains("not a retained settlement"));
+        assert!(
+            !stderr(&refused).contains(&"01".repeat(32)) && !stderr(&refused).contains(&payload)
+        );
+        assert_eq!(std::fs::read_to_string(&record_path).unwrap(), bad);
+        assert_eq!(posted(&server, "/settle").await.len(), 1, "{payload}");
+        assert_eq!(journal(dir.path()), journaled, "no journal for {payload}");
+    }
+    std::fs::write(&record_path, &good).unwrap();
+    let retried = settle(dir.path(), &server, &file, true).success();
+    let both = posted(&server, "/settle").await;
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].body, both[1].body);
+    assert_eq!(std::fs::read_to_string(&record_path).unwrap(), good);
+    assert_no_preimage(&[&retried], dir.path(), &both);
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settle_refuses_every_unproven_or_mismatched_hold_before_sending() {
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let wrong_file = files.path().join("other.preimage");
+    std::fs::write(&wrong_file, format!("{}\n", "02".repeat(32))).unwrap();
+    std::fs::set_permissions(
+        &wrong_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let hold = Hold::new();
+    let soon = unix_now() + 30;
+    let mut unscoped = hold.payment();
+    unscoped.as_object_mut().unwrap().remove("organization_id");
+    let mut cases: Vec<(&str, Value, &Path)> = vec![
+        ("missing scope", unscoped, &file),
+        ("wrong hash", hold.payment(), &wrong_file),
+    ];
+    for (name, pointer, value) in [
+        ("missing wallet", "/wallet_id", json!(null)),
+        ("other scope", "/environment_id", json!(ORG)),
+        ("not a hold", "/type", json!("bolt11")),
+        ("no key", "/data/settlement_key", json!(null)),
+        (
+            "key spec",
+            "/data/settlement_key/key_spec",
+            json!("rsa_2048_spki"),
+        ),
+        ("bad key", "/data/settlement_key/public_key", json!("AAAA")),
+        ("near expiry", "/data/expires_at", json!(rfc3339(soon))),
+        (
+            "lax expiry",
+            "/data/expires_at",
+            json!("2099-01-01T00:00:00+00:00"),
+        ),
+        ("wrong payment", "/id", json!(ORG)),
+        ("wrong direction", "/direction", json!("send")),
+    ] {
+        cases.push((name, with(hold.payment(), pointer, value), &file));
+    }
+    for status in ["receiving", "future", "failed", "expired", "completed"] {
+        cases.push((
+            status,
+            with(hold.payment(), "/status", json!(status)),
+            &file,
+        ));
+    }
+    for (name, payment, preimage) in cases {
+        let (server, dir) = fixture().await;
+        mount_hold(&server, payment).await;
+        let result = settle(dir.path(), &server, preimage, true).code(2);
+        let requests = server.received_requests().await.unwrap();
+        assert!(posted(&server, "/settle").await.is_empty(), "{name}");
+        let kept = dir.path().join(format!("settlements/{RESOURCE}.json"));
+        assert!(!kept.exists(), "{name}");
+        assert_no_preimage(&[&result], dir.path(), &requests);
+    }
+}
+
+fn with(mut value: Value, pointer: &str, replacement: Value) -> Value {
+    *value.pointer_mut(pointer).unwrap() = replacement;
+    value
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settle_requires_the_wallet_to_match_when_one_is_named() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let hold = Hold::new();
+    mount_hold(&server, hold.payment()).await;
+    let result = cli(dir.path(), &server)
+        .args(["payments", "settle", RESOURCE, "--org", ORG, "--env", ENV])
+        .args(["--wallet", RESOURCE, "--execute", "--preimage-file"])
+        .arg(&file)
+        .assert()
+        .code(2);
+    assert!(stderr(&result).contains("different wallet"));
+    assert!(posted(&server, "/settle").await.is_empty());
+}
+
+#[tokio::test]
+async fn cancel_sends_no_body_and_previews_without_sending() {
+    let (server, dir) = fixture().await;
+    let cancel = |execute: bool| {
+        let mut command = cli(dir.path(), &server);
+        command
+            .env_remove("VOLTAGE_EXECUTE")
+            .args(["payments", "cancel", RESOURCE, "--org", ORG, "--env", ENV]);
+        if execute {
+            command.arg("--execute");
+        }
+        command.assert()
+    };
+    let preview = cancel(false).code(6);
+    assert!(json_stdout(&preview)["data"]["body"].is_null());
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let cancel_path = format!("{}/cancel", payment_path());
+    respond_once(&server, route("POST", cancel_path), accepted()).await;
+    let sent = cancel(true).success();
+    assert_eq!(json_stdout(&sent)["http_status"], 202);
+    let requests = posted(&server, "/cancel").await;
+    assert!(requests[0].body.is_empty());
+    server.verify().await;
+}
+
+/// A reservation that cannot be made durable stops the command before any request, and a
+/// reservation that did reach the disk is still there for the next process.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hold_hash_reservation_that_cannot_be_flushed_blocks_the_request() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root opens any directory, so the flush could not fail.
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let path = files.path().join("hold-1.preimage");
+    write_preimage(&path);
+    server
+        .register(route("POST", payments_path()).respond_with(accepted()))
+        .await;
+    let receive = || {
+        let mut command = hold_receive(
+            dir.path(),
+            &server,
+            &["--kind", "bolt11hold", "--execute", "--id", RESOURCE],
+        );
+        command.arg("--preimage-file").arg(&path);
+        command.assert()
+    };
+    // Writable and searchable but not openable: creating a file works, flushing the
+    // directory cannot.
+    let hashes = dir.path().join("hold-hashes");
+    std::fs::create_dir(&hashes).unwrap();
+    std::fs::set_permissions(&hashes, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let failed = receive().code(2);
+    assert!(stderr(&failed).contains("Cannot flush"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(std::fs::read_dir(&hashes).is_err());
+    std::fs::set_permissions(&hashes, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(file_names(&hashes).len(), 0);
+    // The retry flushes everything and goes through; a later process still finds the file.
+    receive().success();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let names = file_names(&hashes);
+    assert_eq!(names.len(), 1);
+    receive().success();
+    assert_eq!(file_names(&hashes), names);
+}
+
+/// Where private files cannot be guaranteed, a preimage file is refused before anything is
+/// written or sent. The Windows CI job only compiles this test; the library tests run there.
+#[cfg(not(unix))]
+#[tokio::test]
+async fn hold_preimage_files_are_refused_where_private_files_cannot_be_guaranteed() {
+    let (server, dir) = fixture().await;
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("hold-1.preimage");
+    for execute in [false, true] {
+        let mut command = cli(dir.path(), &server);
+        command
+            .env_remove("VOLTAGE_EXECUTE")
+            .args(["payments", "generate-preimage", "--output-file"])
+            .arg(&path);
+        if execute {
+            command.arg("--execute");
+        }
+        let failed = command.assert().code(2);
+        assert!(stderr(&failed).contains("not available on this platform"));
+    }
+    assert!(!path.exists());
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

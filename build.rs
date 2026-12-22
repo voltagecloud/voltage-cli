@@ -131,7 +131,8 @@ fn operation_record(
         "auth": auth_scheme(operation),
         "parameters": parameters,
         "body": operation.get("requestBody").is_some(),
-        "description": operation.get("summary").and_then(Value::as_str).unwrap_or(id),
+        // A wrapped summary must occupy a single line in the subcommand list.
+        "description": operation.get("summary").and_then(Value::as_str).unwrap_or(id).replace('\n', " "),
     })
 }
 

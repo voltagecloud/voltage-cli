@@ -277,9 +277,8 @@ fn status_role(status: &str) -> Option<Role> {
     match status {
         "completed" | "succeeded" | "ready" | "active" | "paid" => Some(Role::Success),
         "failed" | "expired" | "error" | "rejected" => Some(Role::Failure),
-        "sending" | "receiving" | "generating" | "approved" | "pending" | "processing" => {
-            Some(Role::Pending)
-        }
+        "sending" | "receiving" | "accepted" | "generating" | "approved" | "pending"
+        | "processing" => Some(Role::Pending),
         _ => None,
     }
 }

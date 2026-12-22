@@ -10,7 +10,7 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 METHODS = {'get', 'post', 'put', 'patch', 'delete', 'head', 'options'}
-EXPECTED_OPERATIONS = 47
+EXPECTED_OPERATIONS = 52
 
 # Commands that talk to the auth service or only to local state, with the routes they call.
 # `auth.rs` is the source; its contract test pins the same endpoints.
@@ -20,13 +20,17 @@ AUTH_COMMANDS = [
     ('voltage auth status', []),
     ('voltage auth import-key', []),
     ('voltage organizations list', [('GET', '/api/v1/users/current')]),
+    ('voltage organizations get', [('GET', '/api/v1/users/current')]),
     ('voltage environments list', [('POST', '/api/v1/oauth/token'), ('GET', '/api/v1/organizations/{organization_id}/environments')]),
+    ('voltage environments get', [('POST', '/api/v1/oauth/token'), ('GET', '/api/v1/organizations/{organization_id}/environments')]),
     ('voltage context', []),
     ('voltage profiles create NAME', []),
     ('voltage profiles get NAME', []),
     ('voltage profiles list', []),
     ('voltage profiles delete NAME', []),
     ('voltage completions SHELL', []),
+    ('voltage feedback', []),
+    ('voltage payments generate-preimage', []),
 ]
 # Commands that use the coinprice service, with the routes they call.
 PRICE_COMMANDS = [
