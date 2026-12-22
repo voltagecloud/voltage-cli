@@ -31,7 +31,7 @@ API fields stay inside `data`. With `--all`, JSON output collects the pages into
 
 ## Errors
 
-API errors keep their codes in JSON output. With `--json`, or when stdout is not a terminal, an error is one JSON object on stderr. When the API rejects a request, `error.detail.http_status` is the HTTP status, and `error.detail.data` is the API's response body. That body includes the API's error `type`, `code`, `detail`, and `context`, and any other fields the API sends, such as a request ID. The CLI does not rename, remap, or remove these fields. The only change is that it replaces secret values, such as `api_key`, with `[REDACTED]`.
+API errors keep their codes in JSON output. With `--json`, or when stdout is not a terminal, an error is one JSON object on stderr. When the API rejects a request, `error.detail.http_status` is the HTTP status, and `error.detail.data` is the API's response body. That body includes the API's error `type`, `code`, `detail`, and `context`, and any other fields the API sends, such as a request ID. The CLI does not rename, remap, or remove these fields. The only change is that it replaces secret values with `[REDACTED]`: the value of a field such as `api_key` or `access_token`, and the credential the request sent wherever it appears in a string.
 
 ```json
 {"error":{"message":"Voltage API returned HTTP 400: Quote is required for payment","exit_code":1,"hint":"A wallet on a USD line of credit needs a quote for each payment. ...","detail":{"http_status":400,"data":{"error":{"type":"quote_required","code":"required","detail":"Quote is required for payment","context":{"field":"quote_id","required":true}}}}}}
@@ -40,7 +40,7 @@ API errors keep their codes in JSON output. With `--json`, or when stdout is not
 - Branch on `error.detail.http_status` and `error.detail.data.error.type` or `.code`. These values come from the API unchanged.
 - `exit_code` is the CLI's failure class, not the HTTP status: 3 for HTTP 401 and 403, and 1 for other API errors. See [exit codes](exit-codes.md).
 - `message` and `hint` are written for people and can change between releases. Do not match on them.
-- A response body that is not JSON, such as an HTML error page from a proxy, is omitted. `message` is `HTTP STATUS: non-JSON response omitted`, and `error.detail` is `null`, so the status is only in `message`. A 403 to `VOLTAGE_API_KEY` is the exception: its `error.detail` has only `credential_sources`.
+- A response body that is not JSON, such as an HTML error page from a proxy, is omitted. `message` is `HTTP STATUS: non-JSON response omitted`, and `error.detail` is `null`, so the status is only in `message`. A 403 to `VOLTAGE_API_KEY` is the exception: its `error.detail` is `{"http_status":403,"data":null,"credential_sources":{...}}`, with a `null` `data` because the body was omitted. A 403 with a JSON body to `VOLTAGE_API_KEY` carries the same `credential_sources` next to its `data`. A non-JSON body on a success status (2xx) is a transport failure, exit code 4. An error status with an empty body has `data: null` in a normal `error.detail`.
 - A request that gets no response, such as a timeout or a failed connection, has no `http_status`. It exits with code 4 or 5.
 - Human output shows the API's error as `details:` lines, without the reason that `error:` already gives. Use JSON to get the complete response.
 
