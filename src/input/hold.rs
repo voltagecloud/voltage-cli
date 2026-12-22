@@ -60,7 +60,7 @@ fn create(operation: OperationId, body: RawPayload<'_>) -> Result<()> {
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Err(Error::usage(
-            "Hold invoices require --payment-hash (64 hex digits)",
+            "Hold invoices require --preimage-file PATH or --payment-hash (64 hex digits)",
         ));
     }
     if body.is_usd() && body.uuid("quote_id")?.is_none() {
@@ -102,25 +102,26 @@ fn amount(amount: RawPayload<'_>) -> Result<()> {
     only(amount, &["amount", "currency", "unit"])
 }
 
+// Cancellation has no body. Settlement is the fresh operation `id` and the encrypted payload.
 fn action(operation: OperationId, body: RawPayload<'_>) -> Result<()> {
+    if operation == OperationId::CancelPayment {
+        return Err(Error::usage("A cancellation takes no request body"));
+    }
     if !body
-        .text("operation_id")
+        .text("id")
         .and_then(|id| id.parse::<Uuid>().ok())
         .is_some_and(|id| !id.is_nil())
     {
         return Err(Error::usage(
-            "Supply a non-nil operation_id UUID and retain it for reconciliation",
+            "Supply a non-nil id UUID and retain it for reconciliation",
         ));
-    }
-    if operation == OperationId::CancelPayment {
-        return only(body, &["operation_id"]);
     }
     if !body.text("payload").is_some_and(compact_jwe) {
         return Err(Error::usage(
             "Settlement requires an encrypted compact JWE payload",
         ));
     }
-    only(body, &["operation_id", "payload"])
+    only(body, &["id", "payload"])
 }
 
 // Screen obvious plaintext. The service authenticates and decrypts the envelope.
@@ -232,16 +233,25 @@ mod tests {
 
     #[test]
     fn reject_plaintext_extra_fields_and_invalid_operation_ids() {
-        let cancel = json!({"operation_id": OPERATION});
-        let settle = json!({"operation_id": OPERATION, "payload":"ab.cd.e-.fa.gh_"});
-        assert!(validate(OperationId::CancelPayment, RawPayload(&cancel)).is_ok());
+        let old = json!({"operation_id": OPERATION, "payload":"ab.cd.e-.fa.gh_"});
+        let settle = json!({"id": OPERATION, "payload":"ab.cd.e-.fa.gh_"});
         assert!(validate(OperationId::SettlePayment, RawPayload(&settle)).is_ok());
+        // The settlement id replaces operation_id, and a cancellation sends no body at all.
+        assert!(validate(OperationId::SettlePayment, RawPayload(&old)).is_err());
         assert!(validate(OperationId::CancelPayment, RawPayload(&settle)).is_err());
-        assert!(validate(OperationId::SettlePayment, RawPayload(&cancel)).is_err());
+        assert!(
+            validate(
+                OperationId::SettlePayment,
+                RawPayload(&json!({"id": OPERATION}))
+            )
+            .is_err()
+        );
         for id in [json!(null), json!("bad"), json!(Uuid::nil())] {
-            let body = json!({"operation_id":id});
-            assert!(validate(OperationId::CancelPayment, RawPayload(&body)).is_err());
+            let body = json!({"id":id, "payload":"ab.cd.e-.fa.gh_"});
+            assert!(validate(OperationId::SettlePayment, RawPayload(&body)).is_err());
         }
+        let plaintext = json!({"id": OPERATION, "payload":"ab.cd.e-.fa.gh_", "preimage":"private"});
+        assert!(validate(OperationId::SettlePayment, RawPayload(&plaintext)).is_err());
         for payload in [
             "fa".repeat(32),
             "ab..cd.ef.gh".into(),

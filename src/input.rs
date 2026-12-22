@@ -14,6 +14,7 @@ use crate::{
     },
     config::{InputSource, ORGANIZATION_HINT, Scope, WALLET_HINT, WEBHOOK_HINT},
     payment::{Amount, AmountUnit, Currency, Network, PaymentDirection, ReceiveKind},
+    preimage::Preimage,
     registry::{Method, Operation, OperationId, Parameter, ParameterLocation, ScopeParameter},
     terminal::read_detached,
 };
@@ -490,7 +491,11 @@ fn send_target(flags: &PaymentFlags) -> Result<SendTarget> {
             ));
         }
     };
-    if flags.kind.is_some() || flags.expiration.is_some() || flags.payment_hash.is_some() {
+    if flags.kind.is_some()
+        || flags.expiration.is_some()
+        || flags.payment_hash.is_some()
+        || flags.preimage_file.is_some()
+    {
         return Err(Error::usage("Send commands do not accept receive flags"));
     }
     if matches!(destination, SendDestination::Onchain { .. }) && flags.amount.is_none() {
@@ -521,11 +526,19 @@ fn receive(
         return Err(Error::usage("Receive currency must match the amount unit"));
     }
     let metadata = metadata(&flags.metadata)?;
+    let payment_hash = match &flags.preimage_file {
+        Some(_) if kind != ReceiveKind::Bolt11Hold => {
+            return Err(Error::usage("--preimage-file requires --kind bolt11hold"));
+        }
+        // Only the hash leaves the file: the preimage is never part of any request.
+        Some(path) => Some(Preimage::read(path)?.payment_hash()),
+        None => flags.payment_hash.clone(),
+    };
     Ok(ReceiveBody {
         id: new_id(flags.id),
         wallet_id: wallet,
         payment_kind: kind,
-        payment_hash: flags.payment_hash.clone(),
+        payment_hash,
         currency: amount.is_none().then_some(currency),
         amount,
         expiration: flags.expiration,

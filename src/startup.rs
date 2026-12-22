@@ -6,16 +6,17 @@ use crate::{
     auth::{self, Discovery, Resolver},
     cli::{
         self, AuthCommand, Command, ContextFlags, ContextFormat, ConvertFlags, DiscoveryCommand,
-        FeedbackFlags, GlobalFlags, Invocation, LocalCommand, ParseFailure, PriceFlags,
-        ProfileCommand,
+        FeedbackFlags, GeneratePreimageFlags, GlobalFlags, Invocation, LocalCommand, ParseFailure,
+        PriceFlags, ProfileCommand,
     },
-    config::{self, Precedence, Profile, Scope, Settings},
+    config::{self, EXECUTE_VARIABLE, Precedence, Profile, Scope, Settings},
     context,
     error::{CredentialSources, ErrorKind},
     feedback::{self, Reporter},
     greeting,
     output::{Envelope, NextStep, Output, OutputFormat, report_error, write_stdout},
     pick,
+    preimage::{self, Preimage},
     price::{PRICE_URL, PriceService},
     style::ColorChoice,
     wallet_currency, wallet_shortlist,
@@ -134,6 +135,11 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
     if let Command::Local(LocalCommand::Feedback(flags)) = &command {
         return file_feedback(flags, &global, output(true)?);
     }
+    // A preimage file needs neither configuration, credentials, nor a network.
+    let command = match command {
+        Command::GeneratePreimage(flags) => return generate_preimage(&flags, &global),
+        other => other,
+    };
     // Price commands need neither configuration nor credentials.
     let mut command = match PriceQuery::try_from(command) {
         Ok(query) => {
@@ -171,7 +177,40 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
             let envelope = session.local(local).await?;
             out.write(envelope, &[])
         }
+        Command::GeneratePreimage(_) => Err(Error::usage("This command needs no configuration")),
     }
+}
+
+/// `payments generate-preimage`: preview by default, then create the private file named by
+/// `--output-file` and report only its hash. Nothing is written, drawn, or reserved on a preview.
+fn generate_preimage(flags: &GeneratePreimageFlags, global: &GlobalFlags) -> Result<()> {
+    let path = global.output_file.as_deref().ok_or_else(|| {
+        Error::usage("payments generate-preimage needs --output-file PATH for the new private file")
+            .with_hint(
+                "Pass a path that does not exist yet, as in `--output-file hold-1.preimage`.",
+            )
+    })?;
+    let execute = flags.execute || config::execute_variable()?.unwrap_or(false);
+    let mut out = Output::new(
+        global.output_format(),
+        global.show_secrets,
+        None,
+        global.color(),
+        global.quiet,
+    )?;
+    if !execute {
+        preimage::check_new(path)?;
+        out.write(preimage::described(path)?, &[])?;
+        return Err(Error::new(
+            ErrorKind::NotExecuted,
+            format!(
+                "Described this change without writing the file; pass --execute or set {EXECUTE_VARIABLE}=1 to create it"
+            ),
+        ));
+    }
+    let preimage = Preimage::generate()?;
+    preimage.write_new(path)?;
+    out.write(Envelope::local(preimage.generated(path))?, &[])
 }
 
 /// `voltage feedback`: a person at a terminal reads two links; anything else gets the report.

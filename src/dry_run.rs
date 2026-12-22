@@ -23,7 +23,7 @@ use serde_json::{Map, Value};
 
 /// Body fields whose values are identifiers, enums, or amounts. Everything else, including
 /// invoices, addresses, descriptions, names, URLs, and metadata, is omitted by default.
-const SHOWN_FIELDS: [&str; 17] = [
+const SHOWN_FIELDS: [&str; 18] = [
     "operation_id",
     "id",
     "wallet_id",
@@ -35,6 +35,7 @@ const SHOWN_FIELDS: [&str; 17] = [
     "max_fee",
     "type",
     "payment_kind",
+    "payment_hash",
     "network",
     "limit",
     "to",
@@ -281,7 +282,7 @@ mod tests {
         full.extend_from_slice(args);
         match Invocation::try_parse_from(full).unwrap().command {
             Command::Api(api) => *api,
-            Command::Local(local) => panic!("expected an API command, got {local:?}"),
+            other => panic!("expected an API command, got {other:?}"),
         }
     }
 

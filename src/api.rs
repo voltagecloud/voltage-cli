@@ -59,6 +59,8 @@ const SESSION_POLL_START: Duration = Duration::from_millis(100);
 /// The one read that reconciles an interrupted payment submission.
 const RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
 const JOURNAL_DIR: &str = "requests";
+/// One record per hold payment hash, so a preimage backs one invoice only.
+const HOLD_HASH_DIR: &str = "hold-hashes";
 
 /// Credential the client presents, decided once from the operation's auth scheme.
 enum Authorization {
@@ -1104,6 +1106,7 @@ impl Call<'_> {
             self.api.terminal.important(PAYMENT_FEE_LIMIT_NOTE);
         }
         if let (Some(id), Some(body)) = (mutation.journal_id, &self.request.body) {
+            reserve_hold_hash(settings, body, id)?;
             journal(settings, operation, scope, body, id, self.api.terminal)?;
         }
         submission.record(operation.id, self.request.resource_id, scope);
@@ -1290,6 +1293,39 @@ impl JournalRecord {
             && self.environment_ids == other.environment_ids
             && self.operation == other.operation
     }
+}
+
+/// A hold invoice's payment hash backs one invoice. Reusing a preimage across invoices lets
+/// anyone who learns it from one settlement take the other's funds, so a second invoice with
+/// the same hash is refused. The same payment ID may resubmit, as a retry does.
+fn reserve_hold_hash(settings: &Settings, body: &Value, id: Uuid) -> Result<()> {
+    let Some(hash) = body
+        .get("payment_hash")
+        .and_then(Value::as_str)
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return Ok(());
+    };
+    private_dir(&settings.dir)?;
+    let dir = settings.dir.join(HOLD_HASH_DIR);
+    private_dir(&dir)?;
+    let path = dir.join(format!("{}.json", hash.to_ascii_lowercase()));
+    if path.exists() {
+        let previous = read_private(&path)?;
+        if previous.trim() == id.to_string() {
+            return Ok(());
+        }
+        return Err(Error::usage(
+            "This payment hash already backs another hold invoice; a preimage must never be reused",
+        )
+        .with_hint(
+            "Create a new file with `voltage payments generate-preimage` for each invoice.",
+        ));
+    }
+    let mut file = new_private(&path)?;
+    file.write_all(id.to_string().as_bytes())?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Record an ID-bearing mutation before submission so an ambiguous outcome can be reconciled.
@@ -1921,7 +1957,7 @@ mod tests {
         full.extend_from_slice(args);
         match Invocation::try_parse_from(full).unwrap().command {
             Command::Api(api) => *api,
-            Command::Local(_) => panic!("expected an API command"),
+            Command::Local(_) | Command::GeneratePreimage(_) => panic!("expected an API command"),
         }
     }
 

@@ -1,0 +1,388 @@
+//! Hold invoice preimage files: generation, safe reading, and the hash a receive sends.
+//!
+//! The caller keeps the file private and unique per invoice. The CLI never accepts a raw
+//! preimage in an argument and never prints one: only the SHA-256 hash leaves this module
+//! in output, a dry run, or an error.
+
+use crate::{
+    Error, Result,
+    config::{check_owner, new_private, read_private},
+    durable,
+    output::{Envelope, Outcome},
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{io::Write, path::Path};
+use zeroize::Zeroizing;
+
+const PREIMAGE_BYTES: usize = 32;
+const FILE_FORMAT: &str = "Use a file that holds the 32 random bytes as 64 lowercase hex digits. `voltage payments generate-preimage` writes one";
+
+/// Thirty-two secret bytes whose SHA-256 hash is a hold invoice's payment hash.
+pub struct Preimage(Zeroizing<[u8; PREIMAGE_BYTES]>);
+
+impl std::fmt::Debug for Preimage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Preimage(<redacted>)")
+    }
+}
+
+impl Preimage {
+    /// Draw 32 bytes from the operating system's CSPRNG.
+    pub fn generate() -> Result<Self> {
+        let mut bytes = Zeroizing::new([0u8; PREIMAGE_BYTES]);
+        getrandom::fill(bytes.as_mut())
+            .map_err(|_| Error::usage("The operating system's random source is unavailable"))?;
+        Ok(Self(bytes))
+    }
+
+    /// Read a private regular file, never following a symlink, and check its format. The
+    /// error never repeats the content.
+    pub fn read(path: &Path) -> Result<Self> {
+        check_directory(path)?;
+        std::fs::symlink_metadata(path).map_err(|error| {
+            Error::usage(format!(
+                "Cannot read preimage file {}: {error}",
+                path.display()
+            ))
+            .with_hint(FILE_FORMAT)
+        })?;
+        let text = read_private(path)?;
+        let digits = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(&text);
+        let mut bytes = Zeroizing::new([0u8; PREIMAGE_BYTES]);
+        let valid = digits.len() == PREIMAGE_BYTES * 2
+            && digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && hex::decode_to_slice(digits, bytes.as_mut()).is_ok();
+        if !valid {
+            return Err(
+                Error::usage(format!("{} is not a 32-byte preimage file", path.display()))
+                    .with_hint(FILE_FORMAT),
+            );
+        }
+        Ok(Self(bytes))
+    }
+
+    /// The SHA-256 of the 32 bytes as 64 lowercase hex digits: the only form that may be shown
+    /// or sent when creating an invoice.
+    pub fn payment_hash(&self) -> String {
+        hex::encode(Sha256::digest(self.0.as_slice()))
+    }
+
+    /// The 64 lowercase hex digits a settlement carries inside its encrypted payload.
+    pub fn hex(&self) -> Zeroizing<String> {
+        Zeroizing::new(hex::encode(self.0.as_slice()))
+    }
+
+    /// Persist a new file before use: exclusive creation with owner-only permissions, never
+    /// replacing an existing path, flushed to disk before the hash is shown.
+    pub fn write_new(&self, path: &Path) -> Result<()> {
+        check_directory(path)?;
+        let mut file = new_private(path).map_err(|error| refusal(path, error))?;
+        let mut line = self.hex();
+        line.push('\n');
+        let written = file
+            .write_all(line.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written {
+            // The file holds no usable secret until fully written; never leave a partial one.
+            let _ = std::fs::remove_file(path);
+            return Err(Error::usage(format!(
+                "Cannot write {}: {error}",
+                path.display()
+            )));
+        }
+        sync_directory(path);
+        Ok(())
+    }
+}
+
+fn refusal(path: &Path, error: Error) -> Error {
+    if path.symlink_metadata().is_ok() {
+        Error::usage(format!(
+            "{} already exists; a preimage file is never overwritten",
+            path.display()
+        ))
+        .with_hint("Pass a path that does not exist yet. Every invoice needs its own preimage.")
+    } else {
+        error
+    }
+}
+
+fn parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// The containing directory must belong to the current user and be closed to everyone else's
+/// writes, so nobody can swap the file or its name.
+fn check_directory(path: &Path) -> Result<()> {
+    durable::require_private_files("A hold preimage file")?;
+    if path.file_name().is_none() {
+        return Err(Error::usage(format!(
+            "{} does not name a file",
+            path.display()
+        )));
+    }
+    let dir = parent(path);
+    let meta = std::fs::metadata(dir).map_err(|error| {
+        Error::usage(format!("Cannot use directory {}: {error}", dir.display()))
+    })?;
+    if !meta.is_dir() {
+        return Err(Error::usage(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    check_owner(&meta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(Error::usage(format!(
+                "{} must not be writable by group or others",
+                dir.display()
+            ))
+            .with_hint(
+                "Keep preimage files in a private directory, such as one created with mode 700.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sync_directory(path: &Path) {
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent(path)) {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// What `generate-preimage` reports: the hash, never the bytes.
+#[derive(Serialize)]
+pub struct Generated<'a> {
+    payment_hash: String,
+    preimage_file: &'a Path,
+}
+
+/// What a preview shows: the file it would create, and nothing secret because nothing exists.
+#[derive(Serialize)]
+struct Described<'a> {
+    operation: &'static str,
+    would_create: &'a Path,
+    mode: &'static str,
+    notes: [&'static str; 2],
+}
+
+/// Refuse a path that creation would refuse, so a preview does not promise a failure.
+pub fn check_new(path: &Path) -> Result<()> {
+    check_directory(path)?;
+    if path.symlink_metadata().is_ok() {
+        return Err(refusal(path, Error::usage("")));
+    }
+    Ok(())
+}
+
+pub fn described(path: &Path) -> Result<Envelope> {
+    Ok(Envelope::new(
+        None,
+        serde_json::to_value(Described {
+            operation: "payments generate-preimage",
+            would_create: path,
+            mode: "0600",
+            notes: [
+                "Nothing was drawn or written. A real run draws 32 random bytes from the operating system and shows only their SHA-256 hash.",
+                "Keep one file per invoice and never share it before you settle.",
+            ],
+        })?,
+        None,
+        Outcome::DryRun,
+    ))
+}
+
+impl Preimage {
+    /// The result of creating the file at `path`.
+    pub fn generated<'a>(&self, path: &'a Path) -> Generated<'a> {
+        Generated {
+            payment_hash: self.payment_hash(),
+            preimage_file: path,
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    const KNOWN: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+    // SHA-256 of 32 bytes of 0x01.
+    const KNOWN_HASH: &str = "72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793";
+
+    #[test]
+    fn a_generated_file_round_trips_and_reports_only_its_hash() {
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        let preimage = Preimage::generate().unwrap();
+        preimage.write_new(&path).unwrap();
+        let again = Preimage::read(&path).unwrap();
+        assert_eq!(again.payment_hash(), preimage.payment_hash());
+        assert_eq!(again.payment_hash().len(), 64);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.len(), 65);
+        assert_eq!(text.trim_end(), preimage.hex().as_str());
+        assert_ne!(Preimage::generate().unwrap().hex(), preimage.hex());
+    }
+
+    #[test]
+    fn the_hash_is_the_sha256_of_the_raw_bytes() {
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        let mut file = new_private(&path).unwrap();
+        writeln!(file, "{KNOWN}").unwrap();
+        assert_eq!(Preimage::read(&path).unwrap().payment_hash(), KNOWN_HASH);
+    }
+
+    #[test]
+    fn a_new_file_is_owner_only_and_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        Preimage::generate().unwrap().write_new(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let before = fs::read(&path).unwrap();
+        let error = Preimage::generate().unwrap().write_new(&path).unwrap_err();
+        assert!(error.to_string().contains("never overwritten"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_symlink_is_never_followed_or_written_through() {
+        let dir = private_dir();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(Preimage::generate().unwrap().write_new(&link).is_err());
+        assert!(!target.exists());
+        fs::write(&target, format!("{KNOWN}\n")).unwrap();
+        assert!(Preimage::read(&link).is_err());
+    }
+
+    #[test]
+    fn unsafe_permissions_and_directories_are_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        fs::write(&path, format!("{KNOWN}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Preimage::read(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Preimage::read(&path).is_ok());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(Preimage::read(&path).is_err());
+        let fresh = dir.path().join("fresh");
+        assert!(Preimage::generate().unwrap().write_new(&fresh).is_err());
+        assert!(!fresh.exists());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(check_new(&dir.path().join("new")).is_ok());
+        assert!(check_new(&path).is_err());
+    }
+
+    #[test]
+    fn a_missing_directory_or_file_name_is_rejected() {
+        let dir = private_dir();
+        let missing = dir.path().join("absent").join("preimage");
+        assert!(Preimage::generate().unwrap().write_new(&missing).is_err());
+        assert!(
+            Preimage::generate()
+                .unwrap()
+                .write_new(Path::new("/"))
+                .is_err()
+        );
+        assert!(Preimage::read(&dir.path().join("absent")).is_err());
+        let file_parent = dir.path().join("plain");
+        fs::write(&file_parent, "x").unwrap();
+        assert!(
+            Preimage::generate()
+                .unwrap()
+                .write_new(&file_parent.join("preimage"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn malformed_files_are_rejected_without_echoing_their_content() {
+        let dir = private_dir();
+        for (index, content) in [
+            "",
+            "abc",
+            &"AB".repeat(32),
+            &format!("{KNOWN}00"),
+            &KNOWN.replace('0', "g"),
+            "secret-material-must-not-leak-into-an-error-message-0123456789abcdef0123",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("file{index}"));
+            let mut file = new_private(&path).unwrap();
+            file.write_all(content.as_bytes()).unwrap();
+            let error = Preimage::read(&path).unwrap_err().to_string();
+            assert!(error.contains("is not a 32-byte preimage file"));
+            assert!(!error.contains(content) || content.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_trailing_newline_is_optional() {
+        let dir = private_dir();
+        for (name, content) in [
+            ("lf", format!("{KNOWN}\n")),
+            ("crlf", format!("{KNOWN}\r\n")),
+            ("bare", KNOWN.into()),
+        ] {
+            let path = dir.path().join(name);
+            let mut file = new_private(&path).unwrap();
+            file.write_all(content.as_bytes()).unwrap();
+            assert_eq!(Preimage::read(&path).unwrap().payment_hash(), KNOWN_HASH);
+        }
+    }
+}
+
+/// Where private files cannot be guaranteed, a preimage file is neither written nor read.
+#[cfg(all(test, not(unix)))]
+mod unsupported_platform {
+    use super::*;
+
+    #[test]
+    fn a_preimage_is_refused_in_both_directions_without_touching_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preimage");
+        let error = Preimage::generate().unwrap().write_new(&path).unwrap_err();
+        assert!(error.to_string().contains("not available on this platform"));
+        assert!(!path.exists());
+        std::fs::write(&path, format!("{}\n", "01".repeat(32))).unwrap();
+        let error = Preimage::read(&path).unwrap_err();
+        assert!(error.to_string().contains("not available on this platform"));
+        assert!(check_new(&dir.path().join("other")).is_err());
+    }
+}
