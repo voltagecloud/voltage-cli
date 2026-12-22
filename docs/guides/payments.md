@@ -131,7 +131,8 @@ voltage payments settle PAYMENT_ID --profile staging --preimage-file hold-1.prei
 voltage payments cancel PAYMENT_ID --profile staging --execute
 ```
 
-`settle` never sends the preimage in clear text. Before it encrypts anything it
+`settle` builds the request from `--preimage-file` and does not accept `--data`.
+It never sends the preimage in clear text. Before it encrypts anything it
 reads the payment again with your credential, and it stops unless all of
 these hold:
 

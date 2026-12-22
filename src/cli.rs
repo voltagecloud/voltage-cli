@@ -1218,7 +1218,7 @@ fn target_args(cmd: ClapCommand, target: ResourceTarget, wallet: bool) -> ClapCo
 fn endpoint(mut cmd: ClapCommand, operation: &Operation, about: String) -> ClapCommand {
     let command_name = cmd.get_name().to_owned();
     let mut notes = Vec::new();
-    if operation.body {
+    if operation.body && operation.id != OperationId::SettlePayment {
         notes.push(
             "Request body:\n  Use either friendly flags or --data @FILE/--data - for a complete JSON object; they cannot be combined."
                 .to_owned(),
@@ -1362,7 +1362,7 @@ fn friendly_requirements(id: OperationId, command_name: &str) -> Option<&'static
             "Select one environment with --env or --profile, then pass --name, --credit-line, --network, and --limit.",
         ),
         (OperationId::SettlePayment, _) => Some(
-            "Pass --preimage-file. A real run reads the payment, requires an accepted hold receive, checks the hash, issued key and signed expiry, encrypts the preimage to the issued key, keeps the exact request in the private configuration directory, and sends it once. Run it again after an uncertain result to resend the identical request. There is no --data: the CLI builds the body.",
+            "Pass --preimage-file. A real run reads the payment, requires an accepted hold receive, checks the hash, issued key and signed expiry, encrypts the preimage to the issued key, keeps the exact request in the private configuration directory, and sends it once. Run it again after an uncertain result to resend the identical request. The CLI builds the request body for you.",
         ),
         (OperationId::TestWebhook, _) => Some(
             "Without --data, sends a test event: a new delivery_id and a payload of type test with event created.",
@@ -1795,6 +1795,16 @@ mod tests {
             .to_string();
         assert!(help.contains("Select one environment with --env or --profile"));
         assert!(help.contains("voltage wallets create"));
+    }
+
+    #[test]
+    fn settlement_help_only_offers_the_preimage_file() {
+        let help = command()
+            .try_get_matches_from(["voltage", "payments", "settle", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("--preimage-file"));
+        assert!(!help.contains("--data"), "{help}");
     }
 
     #[test]

@@ -8,6 +8,8 @@ Version 0.3.0 will release these changes. Its date is set when it ships.
 
 ### Hold invoices
 
+- `payments settle --help` now shows only the supported `--preimage-file` input and removes the incorrect advice to supply a JSON body.
+
 - `payments list --statuses accepted` (alone or repeated with other statuses) and `payments summary --statuses accepted` filter on the new `accepted` receive status, which a hold reports between `receiving` and `completed`. The backend rejects it together with `--direction send`.
 - `payments generate-preimage --output-file PATH --execute` creates a private, never-overwritten file with 32 random bytes for a hold invoice, offline, and prints only its SHA-256 hash. `payments receive --kind bolt11hold --preimage-file PATH` sends that hash, never the preimage. A preview writes nothing. Hold preimage files are refused on native Windows, where owner-only files cannot be guaranteed; use WSL. The preimage file and the payment hash record are flushed to disk, with their directories, before a hash is shown or a request is sent.
 - `payments get PAYMENT_ID --wait accepted` stops on acceptance or a terminal status. `--wait completed` continues past acceptance.
