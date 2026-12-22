@@ -21,7 +21,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    fmt,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -102,6 +105,25 @@ pub enum ApiCredential {
 pub enum Discovery {
     Organizations,
     Environments,
+}
+
+/// A command that only a browser login can run. An API key's error names it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoginCommand {
+    Discover(Discovery, DiscoveryCommand),
+}
+
+impl fmt::Display for LoginCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Discover(Discovery::Organizations, command) => {
+                write!(f, "organizations {}", command.as_str())
+            }
+            Self::Discover(Discovery::Environments, command) => {
+                write!(f, "environments {}", command.as_str())
+            }
+        }
+    }
 }
 
 /// A response from the auth service with its body in zeroized memory.
@@ -190,17 +212,28 @@ async fn auth_request(
     request: reqwest::RequestBuilder,
     terminal: Terminal,
 ) -> Result<AuthResponse> {
-    let _progress = terminal.progress("Waiting for auth service...");
-    let response = request.send().await.map_err(|error| {
+    send_to_auth(request, terminal, |error| {
         Error::no_response(
-            &error,
+            error,
             "Authentication request",
             "; no token request was automatically retried",
             "auth",
             ResponseLimit::Fixed(AUTH_TIMEOUT),
             false,
         )
-    })?;
+    })
+    .await
+}
+
+/// `auth_request` whose transport failure `unanswered` reports, so a change can say that it
+/// may have been applied.
+async fn send_to_auth(
+    request: reqwest::RequestBuilder,
+    terminal: Terminal,
+    unanswered: impl FnOnce(&reqwest::Error) -> Error,
+) -> Result<AuthResponse> {
+    let _progress = terminal.progress("Waiting for auth service...");
+    let response = request.send().await.map_err(|error| unanswered(&error))?;
     let status = response.status().as_u16();
     // Ingress rate limits can return plain text rather than an OAuth response.
     // Device polling still needs to back off; token mutations are never retried.
@@ -982,40 +1015,44 @@ impl Resolver<'_> {
         what: Discovery,
         command: DiscoveryCommand,
     ) -> Result<Value> {
-        // An API key cannot list organizations or environments; say which key was used.
-        let requires_login = || {
-            let noun = match what {
-                Discovery::Organizations => "organizations",
-                Discovery::Environments => "environments",
-            };
-            let command = format!("{noun} {}", command.as_str());
-            if ambient_api_key(self.flags).is_some() {
-                return Error::auth(format!(
-                    "{command} needs a browser login, but this command used VOLTAGE_API_KEY from the environment"
-                ))
-                .with_hint(
-                    "Pass --account NAME to use a saved browser login (`voltage login` creates one), or unset VOLTAGE_API_KEY.",
-                );
-            }
-            let used = self.settings.account_name(scope).unwrap_or_default();
-            Error::auth(format!(
-                "{command} needs a browser login, but the selected credential {used} is an API key"
-            ))
-            .with_hint(
-                "Select a browser login with --account NAME, or sign in with `voltage login`.",
-            )
-        };
         let token = match what {
             Discovery::Organizations => match self.resolve(scope).await? {
                 Credential::Login(login) => login.access_token,
-                Credential::ApiKey(_) => return Err(requires_login()),
+                Credential::ApiKey(_) => {
+                    return Err(self.requires_login(scope, LoginCommand::Discover(what, command)));
+                }
             },
-            Discovery::Environments => match self.resolve_organization(scope).await? {
-                ApiCredential::OrganizationToken(token) => token,
-                ApiCredential::ApiKey(_) => return Err(requires_login()),
-            },
+            Discovery::Environments => {
+                self.login_organization(scope, LoginCommand::Discover(what, command))
+                    .await?
+            }
         };
         self.list(scope, what, &token).await
+    }
+
+    /// The organization token of a browser login, for `command`, which an API key cannot run.
+    async fn login_organization(self, scope: &Scope, command: LoginCommand) -> Result<Secret> {
+        match self.resolve_organization(scope).await? {
+            ApiCredential::OrganizationToken(token) => Ok(token),
+            ApiCredential::ApiKey(_) => Err(self.requires_login(scope, command)),
+        }
+    }
+
+    /// `command` needs a browser login; the error says which API key was used instead.
+    fn requires_login(self, scope: &Scope, command: LoginCommand) -> Error {
+        if ambient_api_key(self.flags).is_some() {
+            return Error::auth(format!(
+                "{command} needs a browser login, but this command used VOLTAGE_API_KEY from the environment"
+            ))
+            .with_hint(
+                "Pass --account NAME to use a saved browser login (`voltage login` creates one), or unset VOLTAGE_API_KEY.",
+            );
+        }
+        let used = self.settings.account_name(scope).unwrap_or_default();
+        Error::auth(format!(
+            "{command} needs a browser login, but the selected credential {used} is an API key"
+        ))
+        .with_hint("Select a browser login with --account NAME, or sign in with `voltage login`.")
     }
 
     /// One discovery listing with a token already in hand: the login's access token for
@@ -1129,6 +1166,28 @@ pub async fn import_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_only_command_is_named_as_typed() {
+        let named = |command: LoginCommand| command.to_string();
+        let discover = LoginCommand::Discover;
+        assert_eq!(
+            named(discover(Discovery::Organizations, DiscoveryCommand::List)),
+            "organizations list"
+        );
+        assert_eq!(
+            named(discover(Discovery::Organizations, DiscoveryCommand::Get)),
+            "organizations get"
+        );
+        assert_eq!(
+            named(discover(Discovery::Environments, DiscoveryCommand::List)),
+            "environments list"
+        );
+        assert_eq!(
+            named(discover(Discovery::Environments, DiscoveryCommand::Get)),
+            "environments get"
+        );
+    }
 
     #[test]
     fn service_urls_require_https_except_on_loopback() {
