@@ -8,6 +8,7 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 - `payments get PAYMENT_ID --wait accepted` stops on acceptance or a terminal status. `--wait completed` continues past acceptance.
 - `payments cancel` sends no request body. `payments settle PAYMENT_ID --preimage-file PATH` replaces `--data`: it checks the hold, the preimage hash, the issued key, the signed expiry and the authenticated payment status (`accepted`), encrypts the preimage (compact JWE, RSA-OAEP-256 with A256GCM), keeps the exact request, and sends only `{id, payload}`. Run it again after an uncertain result to resend the identical request. This follows the backend's pending settle and cancel contract, so check the target deployment first.
 
+- Security: update `serde_json` to 1.0.157 and `url` to 2.5.9, which fix RUSTSEC-2026-0592 (stack overflow on nested `blob:` URLs, reachable through `--origin`), RUSTSEC-2026-0650 (stack overflow parsing hostile JSON), and RUSTSEC-2026-0649 and RUSTSEC-2026-0659 (not reachable in this CLI).
 - Set a wallet's hold limit above 100 with `wallets policies update`. Any positive 32-bit unsigned integer is valid. Send null to restore the 1,000-invoice default.
 
 - Check hold expiry (1–7200 seconds) and wallet capacity before submitting. Use `payments hold-settings get` and `set` to manage wallet and credit line preferences on supported deployments.
