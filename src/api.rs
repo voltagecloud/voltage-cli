@@ -1013,9 +1013,9 @@ impl Call<'_> {
     /// screen that marks payments new or changed since the last read; other output gets one
     /// event envelope per payment, `snapshot` for the first read, then `new` or `updated`.
     /// A refresh the server could not serve (a 5xx, a 429, or a transport failure) is retried
-    /// after its `Retry-After`, or after a growing pause; a rejected credential (401) is
-    /// resolved again once, since a saved login's organization token is short-lived; any
-    /// other failure ends the watch.
+    /// after a growing pause, or after its `Retry-After` when that is longer; a rejected
+    /// credential (401) is resolved again once, since a saved login's organization token is
+    /// short-lived; any other failure ends the watch.
     async fn watch(&mut self, mut response: Response, interval: Duration) -> Result<()> {
         // Each read would otherwise draw a status line over the table.
         self.api.terminal = self.api.terminal.quieted();
@@ -1024,7 +1024,7 @@ impl Call<'_> {
         let mut seen = watch::Seen::default();
         let mut failure = None;
         let mut backoff = Backoff::new(interval, watch::BACKOFF_CEILING);
-        let mut pause = response.retry_after.unwrap_or(interval);
+        let mut pause = watch::pause(response.retry_after, interval);
         let mut reauthorized = false;
         loop {
             let changes = seen.update(&response.body);
@@ -1055,7 +1055,7 @@ impl Call<'_> {
                 .await;
             match sent {
                 Ok(next) => {
-                    pause = next.retry_after.unwrap_or(interval);
+                    pause = watch::pause(next.retry_after, interval);
                     response = next;
                     failure = None;
                     reauthorized = false;
@@ -1068,7 +1068,7 @@ impl Call<'_> {
                     pause = Duration::ZERO;
                 }
                 Err(error) if watch::retries(&error) => {
-                    pause = error.retry_after.unwrap_or_else(|| backoff.pause());
+                    pause = watch::pause(error.retry_after, backoff.pause());
                     failure = Some(error);
                 }
                 Err(error) => return Err(error),
@@ -1600,7 +1600,8 @@ async fn reconcile_payment(api: &Api, request: &Request, scope: &Scope) -> Optio
 }
 
 impl Call<'_> {
-    /// Poll the payment until the wait target, pacing by the server's retry hints.
+    /// Poll the payment until the wait target. The server's retry hints can lengthen a pause
+    /// but never shorten the client's own.
     async fn wait_for_payment(&mut self, mut response: Response, until: WaitTarget) -> Result<()> {
         let (api, invocation, scope, deadline) =
             (&self.api, self.invocation, self.scope, self.deadline);
@@ -1623,7 +1624,9 @@ impl Call<'_> {
             },
             POLL_CEILING,
         );
-        let mut pause = backoff.pause();
+        // The first read's hint counts too, and like every later one it never shortens the
+        // client's own pause.
+        let mut pause = watch::pause(response.retry_after, backoff.pause());
         let mut invoice_presented = false;
         loop {
             let view = PaymentView::from_body(&response.body);
@@ -1702,7 +1705,7 @@ impl Call<'_> {
                 .await;
             match tokio::time::timeout_at(deadline, api.read(&path)).await {
                 Ok(Ok(next)) => {
-                    pause = next.retry_after.unwrap_or_else(|| backoff.pause());
+                    pause = watch::pause(next.retry_after, backoff.pause());
                     response = next;
                 }
                 Ok(Err(error)) if error.http_status() == Some(404) => pause = backoff.pause(),
