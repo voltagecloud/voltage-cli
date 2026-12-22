@@ -4,6 +4,8 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 ## Unreleased
 
+- Bound wallet pagination per organization and reject malformed cursors and Solana mints that decode to all zeros or have an invalid decoded size.
+
 - Follow wallet cursor pages for wallet pickers and `wallets list --all-orgs --all`.
 
 - Receive USDC/USDT with an explicit USD-to-deployment quote, display token amounts using deployment decimals, and show the address with `--qr` or `--copy`. Stablecoin receives require organization enablement; QR/copy requires a valid deployment in the response.

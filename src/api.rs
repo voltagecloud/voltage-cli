@@ -170,6 +170,7 @@ async fn checkout_token(invocation: &ApiInvocation, variable: &str) -> Result<Se
 }
 
 struct Response {
+    body_bytes: usize,
     status: u16,
     body: Value,
     /// Server pacing for the next poll, from `x-retry-after-ms` or `retry-after`.
@@ -352,6 +353,7 @@ impl Api {
                 .redacted(&self.secrets()));
         }
         Ok(Response {
+            body_bytes: bytes.len(),
             status,
             body,
             retry_after,
@@ -743,6 +745,36 @@ pub async fn organization_wallets(
     wallet_pages(&api, request, invocation.all, global.timeout).await
 }
 
+#[derive(Default)]
+struct WalletBudget {
+    pages: usize,
+    bytes: usize,
+    wallets: usize,
+}
+
+impl WalletBudget {
+    fn check<'a>(&mut self, response: &'a Response) -> Result<&'a [Value]> {
+        let body = &response.body;
+        self.pages += 1;
+        self.bytes += response.body_bytes;
+        let items = body
+            .as_array()
+            .or_else(|| body.get("items").and_then(Value::as_array))
+            .ok_or_else(|| Error::transport("API returned an invalid wallet list"))?;
+        self.wallets += items.len();
+        if self.pages > 1000 || self.bytes > MAX_RESPONSE_BYTES || self.wallets > 100_000 {
+            return Err(Error::transport(
+                "Wallet pagination limit exceeded; narrow the wallet filters",
+            ));
+        }
+        if body.is_object() {
+            PageView::deserialize(body)
+                .map_err(|_| Error::transport("Invalid wallet pagination metadata"))?;
+        }
+        Ok(items)
+    }
+}
+
 /// Read wallet pages with one deadline, retaining filters as the cursor advances.
 async fn wallet_pages(
     api: &Api,
@@ -753,29 +785,23 @@ async fn wallet_pages(
     let deadline = Instant::now() + timeout;
     let mut wallets = Vec::new();
     let mut cursors = BTreeSet::new();
+    let mut budget = WalletBudget::default();
     loop {
-        let body = tokio::time::timeout_at(
+        let response = tokio::time::timeout_at(
             deadline,
             api.send(Method::Get, &request.path, &request.query, None),
         )
         .await
         .map_err(|_| {
             Error::timeout("Wallet pagination deadline exceeded; use a longer --timeout")
-        })??
-        .body;
-        if body.is_object() {
-            PageView::deserialize(&body)
-                .map_err(|_| Error::transport("Invalid wallet pagination metadata"))?;
-        }
+        })??;
+        let items = budget.check(&response)?;
+        let body = &response.body;
         let next = if follow {
-            next_page(&body, &request)?
+            next_page(body, &request)?
         } else {
             None
         };
-        let items = body
-            .as_array()
-            .or_else(|| body.get("items").and_then(Value::as_array))
-            .ok_or_else(|| Error::transport("API returned an invalid wallet list"))?;
         wallets.extend(items.iter().cloned());
         let Some((name, value)) = next else {
             return Ok(Value::Array(wallets));
@@ -1000,6 +1026,7 @@ impl Call<'_> {
                     ..
                 },
             ) if error.http_status() == Some(404) => Response {
+                body_bytes: 0,
                 status: 404,
                 body: Value::Null,
                 retry_after: None,
@@ -1830,7 +1857,11 @@ impl Call<'_> {
     ) -> Result<()> {
         let mut pages = Vec::new();
         let mut cursors = BTreeSet::new();
+        let mut budget = WalletBudget::default();
         loop {
+            if self.invocation.operation.id == OperationId::GetAllOrganizationsWalletsAsUser {
+                budget.check(&response)?;
+            }
             let next = if follow {
                 next_page(&response.body, &self.request)?
             } else {
@@ -1950,6 +1981,32 @@ fn next_page(body: &Value, request: &Request) -> Result<Option<(String, String)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallet_budget_limits_total_bytes_and_pages() {
+        let mut response = Response {
+            status: 200,
+            body: serde_json::json!([]),
+            body_bytes: 1,
+            retry_after: None,
+        };
+        let mut budget = WalletBudget::default();
+        for _ in 0..1000 {
+            budget.check(&response).unwrap();
+        }
+        assert!(budget.check(&response).is_err());
+        let mut budget = WalletBudget::default();
+        budget.check(&response).unwrap();
+        response.body_bytes = MAX_RESPONSE_BYTES;
+        assert!(budget.check(&response).is_err());
+        let mut budget = WalletBudget::default();
+        response.body_bytes = 250_001;
+        response.body = Value::Array(vec![Value::Null; 50_000]);
+        budget.check(&response).unwrap();
+        budget.check(&response).unwrap();
+        response.body = serde_json::json!([{}]);
+        assert!(budget.check(&response).is_err());
+    }
 
     #[test]
     fn stablecoin_quote_requests_receive_scoped_error_hints() {

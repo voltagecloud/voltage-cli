@@ -703,6 +703,8 @@ async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
                 "event: updated\ndata: {\"status\":\"completed\"}\n\n",
                 "text/event-stream",
             )
+        } else if op.id == OperationId::GetAllOrganizationsWalletsAsUser {
+            ok(json!({"items":[], "has_more":false}))
         } else if op.method == Method::Get {
             ok(json!({"id":target,"environment_id":ENV,"extra":"preserved"}))
         } else {
@@ -4219,6 +4221,8 @@ async fn stablecoin_get_qr_reaches_ready_without_waiting_for_credit() {
         Value::Null,
         json!("usd"),
         json!("usdc:ethereum_sepolia:bad:6"),
+        json!(format!("usdc:solana_devnet:{}:6", "z".repeat(44))),
+        json!(format!("usdc:solana_devnet:{}:6", "1".repeat(32))),
     ] {
         let (server, dir) = fixture().await;
         respond_once(
@@ -4231,13 +4235,14 @@ async fn stablecoin_get_qr_reaches_ready_without_waiting_for_credit() {
         .await;
         let result = cli(dir.path(), &server)
             .args([
-                "payments", "get", RESOURCE, "--org", ORG, "--env", ENV, "--qr",
+                "payments", "get", RESOURCE, "--org", ORG, "--env", ENV, "--qr", "--copy",
             ])
             .assert()
             .success();
         assert_eq!(json_stdout(&result)["outcome"], "ready");
         assert!(!stderr(&result).contains("Scan to pay:"));
-        assert!(stderr(&result).contains("suppressed"));
+        assert!(stderr(&result).contains("QR and clipboard suppressed"));
+        assert!(!stderr(&result).contains("copied to the clipboard"));
     }
 }
 
@@ -8699,6 +8704,10 @@ async fn wallet_page_failures_do_not_produce_a_shortlist() {
     for (body, message) in [
         (json!({}), "invalid wallet list"),
         (
+            Value::Array(vec![Value::Null; 100_001]),
+            "Wallet pagination limit exceeded",
+        ),
+        (
             json!({"items":[],"has_more":true,"next_cursor":12}),
             "Invalid wallet pagination metadata",
         ),
@@ -8826,4 +8835,36 @@ async fn hold_actions_preview_without_sending_or_printing_payloads() {
     assert!(!stdout(&result).contains("sensitive"));
     assert!(!stderr(&result).contains("sensitive"));
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wallet_list_all_rejects_malformed_later_pages() {
+    for (page, expected) in [
+        (
+            json!({"items":[],"has_more":true,"next_cursor":12}),
+            "Invalid wallet pagination metadata",
+        ),
+        (json!({}), "invalid wallet list"),
+        (json!({"items":null}), "invalid wallet list"),
+    ] {
+        let (server, dir) = fixture().await;
+        respond_once(
+            &server,
+            route("GET", wallets_path(ORG)).and(query_param_is_missing("cursor")),
+            ok(json!({"items":[],"has_more":true,"next_cursor":"second"})),
+        )
+        .await;
+        respond_once(
+            &server,
+            route("GET", wallets_path(ORG)).and(query_param("cursor", "second")),
+            ok(page),
+        )
+        .await;
+        let result = cli(dir.path(), &server)
+            .args(["wallets", "list", "--org", ORG, "--env", ENV, "--all"])
+            .assert()
+            .failure();
+        assert!(stderr(&result).contains(expected));
+        assert!(!stdout(&result).contains("pages"));
+    }
 }

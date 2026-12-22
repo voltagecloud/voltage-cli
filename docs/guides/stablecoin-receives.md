@@ -13,6 +13,7 @@ Non-mainnet wallets pair with sepolia, hoodi, or devnet deployments; mainnet wal
 Supported token networks are `ethereum_mainnet`, `ethereum_sepolia`, `ethereum_hoodi`, `solana_mainnet`, and `solana_devnet`.
 This network list mirrors backend `c19a7785`; new networks require a CLI update.
 Ethereum contract text requires lowercase hex; mixed-case EIP-55 text is rejected by the backend.
+Solana mints must decode from Base58 to exactly 32 bytes with at least one nonzero byte.
 The deployment contract and decimals must identify the actual token. A ticker alone is insufficient.
 
 These commands create resources and require `--execute`:

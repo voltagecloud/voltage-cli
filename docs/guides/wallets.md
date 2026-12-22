@@ -9,6 +9,7 @@ A wallet belongs to an organization and one environment. `--profile` (or `--org`
 Ordinary wallet lists return the complete array. Passing a paging, sorting,
 network or credit-line filter opts into cursor pages for a single organization.
 Use `--all` to follow all pages. Omit page filters with `--all-orgs`.
+Each wallet listing is limited to 1,000 pages, 100,000 wallets and 64 MiB of response bodies per organization.
 
 ## List wallets in every organization
 
