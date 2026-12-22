@@ -7693,6 +7693,86 @@ fn create_environment_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn environments_create_describes_the_request_without_sending_it() {
+    let auth = MockServer::start().await;
+    let (api, dir) = fixture().await;
+    seeded_login(dir.path(), &auth, false);
+    let args = create_environment_args(&["--name", "staging", "--id", RESOURCE]);
+    for variable in [None, Some("0")] {
+        let mut command = cli(dir.path(), &api);
+        command.env_remove("VOLTAGE_EXECUTE");
+        if let Some(value) = variable {
+            command.env("VOLTAGE_EXECUTE", value);
+        }
+        let result = command.args(&args).assert().code(6);
+        let described = json_stdout(&result);
+        assert_eq!(described["outcome"], "dry_run");
+        assert_eq!(described["http_status"], Value::Null);
+        assert_eq!(described["resource_id"], RESOURCE);
+        assert_eq!(described["data"]["method"], "POST");
+        assert_eq!(
+            described["data"]["url"],
+            format!("{}{}", auth.uri(), environments_path())
+        );
+        // The name is private by default, like any free text in a described body.
+        assert_eq!(
+            described["data"]["body"],
+            json!({"environment_id": RESOURCE, "organization_id": ORG, "name": "[OMITTED]"})
+        );
+        assert_eq!(described["data"]["values_omitted"], true);
+        assert_eq!(json_error(&result)["error"]["exit_code"], 6);
+    }
+
+    // Without --id the description reports the ID it generated; --show-secrets shows the name.
+    let result = cli(dir.path(), &api)
+        .env_remove("VOLTAGE_EXECUTE")
+        .args(create_environment_args(&[
+            "--name",
+            "staging",
+            "--show-secrets",
+        ]))
+        .assert()
+        .code(6);
+    let described = json_stdout(&result);
+    assert_eq!(described["data"]["body"]["name"], "staging");
+    assert_eq!(described["data"]["values_omitted"], false);
+    assert_eq!(
+        described["data"]["body"]["environment_id"],
+        described["resource_id"]
+    );
+    assert!(
+        described["data"]["notes"]
+            .to_string()
+            .contains("a real run generates a new one unless you pass --id"),
+        "{described}"
+    );
+    assert!(auth.received_requests().await.unwrap().is_empty());
+    assert!(api.received_requests().await.unwrap().is_empty());
+
+    // With no saved login, the description names the auth service --auth-url selects.
+    let empty = private_tempdir();
+    let result = cli(empty.path(), &api)
+        .env_remove("VOLTAGE_EXECUTE")
+        .env_remove("VOLTAGE_API_KEY")
+        .args([
+            "environments",
+            "create",
+            "--org",
+            ORG,
+            "--name",
+            "staging",
+            "--auth-url",
+            "http://127.0.0.1:9/api/v1/",
+        ])
+        .assert()
+        .code(6);
+    assert_eq!(
+        json_stdout(&result)["data"]["url"],
+        format!("http://127.0.0.1:9/api/v1{}", environments_path())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn environments_create_sends_the_environment_once_and_reports_its_id() {
     let auth = MockServer::start().await;
     let (api, dir) = fixture().await;
