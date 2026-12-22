@@ -8787,6 +8787,105 @@ async fn a_preimage_file_backs_one_invoice_and_a_retry_of_that_invoice_is_allowe
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
+/// A preimage file kept after a failed directory flush is not a basis for an invoice until
+/// its directory is confirmed on disk, and the secret is never printed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kept_preimage_file_is_not_used_until_its_directory_is_durable() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let path = files.path().join("hold-1.preimage");
+    let mode = |mode| std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(mode));
+    server
+        .register(route("POST", payments_path()).respond_with(accepted()))
+        .await;
+    // Writable and searchable but not openable: the file is created, its directory cannot
+    // be flushed.
+    mode(0o300).unwrap();
+    let generated = cli(dir.path(), &server)
+        .args([
+            "payments",
+            "generate-preimage",
+            "--execute",
+            "--output-file",
+        ])
+        .arg(&path)
+        .assert()
+        .code(2);
+    assert!(stderr(&generated).contains("Cannot flush"));
+    let receive = || {
+        let mut command = hold_receive(
+            dir.path(),
+            &server,
+            &["--kind", "bolt11hold", "--execute", "--id", RESOURCE],
+        );
+        command.arg("--preimage-file").arg(&path);
+        command.assert()
+    };
+    let refused = receive().code(2);
+    assert!(stderr(&refused).contains("Cannot flush"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    mode(0o700).unwrap();
+    let secret = std::fs::read_to_string(&path).unwrap();
+    for output in [stdout(&generated), stderr(&generated), stderr(&refused)] {
+        assert!(!output.contains(secret.trim()));
+    }
+    receive().success();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// A reservation that cannot be made durable stops the command before any request, and a
+/// reservation that did reach the disk is still there for the next process.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hold_hash_reservation_that_cannot_be_flushed_blocks_the_request() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root opens any directory, so the flush could not fail.
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let path = files.path().join("hold-1.preimage");
+    write_preimage(&path);
+    server
+        .register(route("POST", payments_path()).respond_with(accepted()))
+        .await;
+    let receive = || {
+        let mut command = hold_receive(
+            dir.path(),
+            &server,
+            &["--kind", "bolt11hold", "--execute", "--id", RESOURCE],
+        );
+        command.arg("--preimage-file").arg(&path);
+        command.assert()
+    };
+    // Writable and searchable but not openable: creating a file works, flushing the
+    // directory cannot.
+    let hashes = dir.path().join("hold-hashes");
+    std::fs::create_dir(&hashes).unwrap();
+    std::fs::set_permissions(&hashes, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let failed = receive().code(2);
+    assert!(stderr(&failed).contains("Cannot flush"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(std::fs::read_dir(&hashes).is_err());
+    std::fs::set_permissions(&hashes, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(file_names(&hashes).len(), 0);
+    // The retry flushes everything and goes through; a later process still finds the file.
+    receive().success();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let names = file_names(&hashes);
+    assert_eq!(names.len(), 1);
+    receive().success();
+    assert_eq!(file_names(&hashes), names);
+}
+
 /// Where private files cannot be guaranteed, a preimage file is refused before anything is
 /// written or sent. The Windows CI job only compiles this test; the library tests run there.
 #[cfg(not(unix))]

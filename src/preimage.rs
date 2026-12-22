@@ -6,13 +6,13 @@
 
 use crate::{
     Error, Result,
-    config::{check_owner, new_private, read_private},
-    durable,
+    config::{check_owner, read_private},
+    durable::{self, create_new, parent_of},
     output::{Envelope, Outcome},
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{io::Write, path::Path};
+use std::path::Path;
 use zeroize::Zeroizing;
 
 const PREIMAGE_BYTES: usize = 32;
@@ -79,46 +79,43 @@ impl Preimage {
     }
 
     /// Persist a new file before use: exclusive creation with owner-only permissions, never
-    /// replacing an existing path, flushed to disk before the hash is shown.
+    /// replacing an existing path. The content and the directory entry are flushed to disk
+    /// before the hash may be shown, and a failed flush is an error. A file whose directory flush failed is kept.
     pub fn write_new(&self, path: &Path) -> Result<()> {
         check_directory(path)?;
-        let mut file = new_private(path).map_err(|error| refusal(path, error))?;
-        let mut line = self.hex();
+        // One allocation, so growing the line never leaves an unzeroed copy of the secret.
+        let mut line = Zeroizing::new(String::with_capacity(PREIMAGE_BYTES * 2 + 1));
+        line.push_str(&self.hex());
         line.push('\n');
-        let written = file
-            .write_all(line.as_bytes())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(error) = written {
-            // The file holds no usable secret until fully written; never leave a partial one.
-            let _ = std::fs::remove_file(path);
-            return Err(Error::usage(format!(
-                "Cannot write {}: {error}",
-                path.display()
-            )));
+        if path.symlink_metadata().is_ok() {
+            return Err(refusal(path));
         }
-        sync_directory(path);
-        Ok(())
+        create_new(path, line.as_bytes()).map_err(|error| {
+            if path.symlink_metadata().is_err() {
+                return error;
+            }
+            // The file exists, but that does not make it ours: a competing generator may
+            // have published first, and our link then failed. It is ours only if it holds
+            // exactly the bytes this call wrote.
+            if Self::read(path).is_ok_and(|kept| kept.0 == self.0) {
+                // Published but not confirmed on disk, and kept. No hash was shown for it.
+                return error.and_hint("Its hash was not shown. Keep the file: `receive --preimage-file` confirms it on disk before use. Or run the command again with a new path.");
+            }
+            Error::usage(format!(
+                "{} already exists; a preimage file is never overwritten",
+                path.display()
+            ))
+            .with_hint("Another process created it first and it was left untouched. It may back an invoice: keep it, and find out what created it before any change. Use a new path for this preimage.")
+        })
     }
 }
 
-fn refusal(path: &Path, error: Error) -> Error {
-    if path.symlink_metadata().is_ok() {
-        Error::usage(format!(
-            "{} already exists; a preimage file is never overwritten",
-            path.display()
-        ))
-        .with_hint("Pass a path that does not exist yet. Every invoice needs its own preimage.")
-    } else {
-        error
-    }
-}
-
-fn parent(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
+fn refusal(path: &Path) -> Error {
+    Error::usage(format!(
+        "{} already exists; a preimage file is never overwritten",
+        path.display()
+    ))
+    .with_hint("Pass a path that does not exist yet. Every invoice needs its own preimage.")
 }
 
 /// The containing directory must belong to the current user and be closed to everyone else's
@@ -131,7 +128,7 @@ fn check_directory(path: &Path) -> Result<()> {
             path.display()
         )));
     }
-    let dir = parent(path);
+    let dir = parent_of(path);
     let meta = std::fs::metadata(dir).map_err(|error| {
         Error::usage(format!("Cannot use directory {}: {error}", dir.display()))
     })?;
@@ -158,15 +155,6 @@ fn check_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sync_directory(path: &Path) {
-    #[cfg(unix)]
-    if let Ok(dir) = std::fs::File::open(parent(path)) {
-        let _ = dir.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
 /// What `generate-preimage` reports: the hash, never the bytes.
 #[derive(Serialize)]
 pub struct Generated<'a> {
@@ -187,7 +175,7 @@ struct Described<'a> {
 pub fn check_new(path: &Path) -> Result<()> {
     check_directory(path)?;
     if path.symlink_metadata().is_ok() {
-        return Err(refusal(path, Error::usage("")));
+        return Err(refusal(path));
     }
     Ok(())
 }
@@ -222,7 +210,9 @@ impl Preimage {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::config::new_private;
     use std::fs;
+    use std::io::Write;
 
     fn private_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -365,6 +355,110 @@ mod tests {
             file.write_all(content.as_bytes()).unwrap();
             assert_eq!(Preimage::read(&path).unwrap().payment_hash(), KNOWN_HASH);
         }
+    }
+
+    #[test]
+    fn a_failed_file_flush_leaves_no_file_and_a_retry_works() {
+        use crate::durable::faults::{self, Kind};
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        let preimage = Preimage::generate().unwrap();
+        faults::set(Some(Kind::File));
+        let error = preimage.write_new(&path).unwrap_err().to_string();
+        assert!(error.contains("Cannot flush"), "{error}");
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+        faults::set(None);
+        preimage.write_new(&path).unwrap();
+        assert_eq!(
+            Preimage::read(&path).unwrap().payment_hash(),
+            preimage.payment_hash()
+        );
+    }
+
+    /// Two generators race for one path. The loser's link fails after the winner published, so
+    /// it must refuse without deletion advice, leave the winner's bytes, and show no secret.
+    #[test]
+    fn a_generator_that_loses_the_race_refuses_without_advising_deletion() {
+        use crate::durable::faults;
+        use std::sync::mpsc::channel;
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        let (winner, loser) = (Preimage::generate().unwrap(), Preimage::generate().unwrap());
+        let (reached, at_link) = channel();
+        let (resume, resumed) = channel();
+        let error = std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                faults::pause_link(reached, resumed);
+                loser.write_new(&path)
+            });
+            at_link.recv_timeout(faults::BOUND).unwrap();
+            winner.write_new(&path).unwrap();
+            let _ = resume.send(());
+            run.join().unwrap().unwrap_err()
+        });
+        let shown = format!("{error} {}", error.hint.as_deref().unwrap_or_default());
+        assert!(
+            shown.contains("already exists") && shown.contains("untouched"),
+            "{shown}"
+        );
+        assert!(!shown.to_lowercase().contains("delete"), "{shown}");
+        for secret in [winner.hex(), loser.hex()] {
+            assert!(!shown.contains(secret.as_str()), "{shown}");
+        }
+        assert_eq!(Preimage::read(&path).unwrap().hex(), winner.hex());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_directory_flush_keeps_the_file_and_it_can_be_confirmed_or_replaced_at_a_new_path() {
+        use crate::durable::{
+            faults::{self, Kind},
+            resync,
+        };
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        let preimage = Preimage::generate().unwrap();
+        faults::set(Some(Kind::Directory));
+        let error = preimage.write_new(&path).unwrap_err();
+        assert!(error.to_string().contains("Cannot flush"), "{error}");
+        assert!(
+            error
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("hash was not shown")
+        );
+        // Kept whole, so another caller that found it is not left with nothing.
+        assert_eq!(Preimage::read(&path).unwrap().hex(), preimage.hex());
+        // A second attempt at the same path never replaces it.
+        let again = Preimage::generate().unwrap();
+        let error = again.write_new(&path).unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(Preimage::read(&path).unwrap().hex(), preimage.hex());
+        assert!(resync(&path).is_err());
+        faults::set(None);
+        resync(&path).unwrap();
+        let fresh = dir.path().join("second");
+        again.write_new(&fresh).unwrap();
+        assert_eq!(
+            Preimage::read(&fresh).unwrap().payment_hash(),
+            again.payment_hash()
+        );
+    }
+
+    #[test]
+    fn a_file_survives_a_restart_whole_and_without_temporary_names() {
+        let dir = private_dir();
+        let path = dir.path().join("preimage");
+        let preimage = Preimage::generate().unwrap();
+        preimage.write_new(&path).unwrap();
+        // A new process sees only what is on disk.
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(names.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{}\n", preimage.hex().as_str())
+        );
     }
 }
 

@@ -15,7 +15,7 @@ use crate::{
         API_URL, EXECUTE_VARIABLE, Scope, Settings, Source, new_private, private_dir, read_private,
         read_secret, shell_word,
     },
-    dry_run,
+    dry_run, durable,
     error::{CredentialSources, ErrorDetail, ErrorKind, ResponseLimit},
     input::{PaginationMode, Request},
     output::{Envelope, LiveScreen, NextStep, Outcome, Output},
@@ -1306,26 +1306,41 @@ fn reserve_hold_hash(settings: &Settings, body: &Value, id: Uuid) -> Result<()> 
     else {
         return Ok(());
     };
-    private_dir(&settings.dir)?;
+    durable::create_private_dir(&settings.dir)?;
     let dir = settings.dir.join(HOLD_HASH_DIR);
-    private_dir(&dir)?;
+    durable::create_private_dir(&dir)?;
     let path = dir.join(format!("{}.json", hash.to_ascii_lowercase()));
     if path.exists() {
         let previous = read_private(&path)?;
         if previous.trim() == id.to_string() {
-            return Ok(());
+            // An earlier attempt may have failed to flush this file; confirm it now.
+            return durable::resync(&path).map_err(|error| error.with_hint(retry_hint(id)));
         }
-        return Err(Error::usage(
-            "This payment hash already backs another hold invoice; a preimage must never be reused",
-        )
-        .with_hint(
-            "Create a new file with `voltage payments generate-preimage` for each invoice.",
-        ));
+        return Err(hash_conflict());
     }
-    let mut file = new_private(&path)?;
-    file.write_all(id.to_string().as_bytes())?;
-    file.sync_all()?;
-    Ok(())
+    durable::create_new(&path, id.to_string().as_bytes()).map_err(|error| {
+        // A failed directory flush keeps the record, and the retry confirms it. Only name
+        // the ID when the record is this payment's: a caller that lost the race to publish
+        // holds an ID that was never saved, and repeating it would be refused.
+        match read_private(&path) {
+            Ok(saved) if saved.trim() == id.to_string() => error.with_hint(retry_hint(id)),
+            Ok(_) => hash_conflict(),
+            Err(_) => error,
+        }
+    })
+}
+
+fn hash_conflict() -> Error {
+    Error::usage(
+        "This payment hash already backs another hold invoice; a preimage must never be reused",
+    )
+    .with_hint("Create a new file with `voltage payments generate-preimage` for each invoice.")
+}
+
+/// A kept reservation belongs to this payment ID. Repeating the command without `--id` draws
+/// a new ID, which the reservation then refuses, so the hint names the ID to repeat.
+fn retry_hint(id: Uuid) -> String {
+    format!("The reservation was kept for payment {id}. Run the same command again with --id {id}.")
 }
 
 /// Record an ID-bearing mutation before submission so an ambiguous outcome can be reconciled.
@@ -2639,5 +2654,127 @@ mod tests {
             bounded_body(response, 64).await.ok().map(|body| body.len()),
             Some(64)
         );
+    }
+
+    /// The creator of a reservation fails to flush its directory after another caller has
+    /// already found the record. The record must stay, for that caller and for the retry.
+    #[cfg(unix)]
+    #[test]
+    fn a_reservation_found_by_another_caller_survives_the_creators_failed_flush() {
+        use crate::durable::faults;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc::channel;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+        let hash = "ab".repeat(32);
+        let body = json!({"payment_hash": hash});
+        let (first, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let record = dir.path().join(HOLD_HASH_DIR).join(format!("{hash}.json"));
+        let (reached, published) = channel();
+        let (resume, resumed) = channel();
+        let creator = std::thread::scope(|scope| {
+            let creator = scope.spawn(|| {
+                faults::pause_directory_flush(reached, resumed);
+                faults::fail_directory_after_publishing(Some(record.clone()));
+                reserve_hold_hash(&settings, &body, first)
+            });
+            // Let the creator's earlier flushes pass; stop it at the one after the link.
+            loop {
+                published.recv_timeout(faults::BOUND).unwrap();
+                if record.exists() {
+                    break;
+                }
+                let _ = resume.send(());
+            }
+            // The same payment ID, retrying elsewhere, confirms the record and may go on.
+            reserve_hold_hash(&settings, &body, first).unwrap();
+            // Another invoice still may not take the hash.
+            let refused = reserve_hold_hash(&settings, &body, other).unwrap_err();
+            assert!(refused.to_string().contains("already backs another"));
+            let _ = resume.send(());
+            creator.join().unwrap()
+        });
+        let error = creator.unwrap_err();
+        assert!(error.to_string().contains("Cannot flush"), "{error}");
+        let hint = error.hint.as_deref().unwrap();
+        assert!(
+            hint.contains("kept") && hint.contains(&format!("--id {first}")),
+            "{hint}"
+        );
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), first.to_string());
+        // The creator's own retry and a later process find the same record.
+        reserve_hold_hash(&settings, &body, first).unwrap();
+        assert!(reserve_hold_hash(&settings, &body, other).is_err());
+    }
+
+    /// Two receives with the same hash and different generated IDs race to publish. The loser's
+    /// link fails after the winner's record exists; it must be refused as a conflict, with no
+    /// hint to repeat its own ID, which was never saved.
+    #[cfg(unix)]
+    #[test]
+    fn the_caller_that_loses_the_race_for_a_hash_is_refused_without_a_misleading_id() {
+        use crate::durable::faults;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc::channel;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+        let hash = "ef".repeat(32);
+        let body = json!({"payment_hash": hash});
+        let (winner, loser) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let record = dir.path().join(HOLD_HASH_DIR).join(format!("{hash}.json"));
+        let (reached, at_link) = channel();
+        let (resume, resumed) = channel();
+        let refused = std::thread::scope(|scope| {
+            let loser_run = scope.spawn(|| {
+                faults::pause_link(reached, resumed);
+                reserve_hold_hash(&settings, &body, loser)
+            });
+            // The loser has seen no record and stands at its link; the winner publishes now.
+            at_link.recv_timeout(faults::BOUND).unwrap();
+            reserve_hold_hash(&settings, &body, winner).unwrap();
+            let _ = resume.send(());
+            loser_run.join().unwrap()
+        });
+        let error = refused.unwrap_err();
+        assert!(
+            error.to_string().contains("already backs another"),
+            "{error}"
+        );
+        let hint = error.hint.as_deref().unwrap_or_default();
+        assert!(
+            !hint.contains("--id") && !hint.contains(&loser.to_string()),
+            "{hint}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            winner.to_string()
+        );
+        reserve_hold_hash(&settings, &body, winner).unwrap();
+    }
+
+    /// A generated ID is unknown to the user, so the error of a kept reservation names it:
+    /// repeating the command without `--id` would draw another ID, which is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_reservation_names_a_generated_id_and_refuses_a_different_one() {
+        use crate::durable::faults;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = Settings::open(dir.path().to_path_buf()).unwrap();
+        let hash = "cd".repeat(32);
+        let body = json!({"payment_hash": hash});
+        let record = dir.path().join(HOLD_HASH_DIR).join(format!("{hash}.json"));
+        let generated = Uuid::new_v4();
+        faults::fail_directory_after_publishing(Some(record));
+        let error = reserve_hold_hash(&settings, &body, generated).unwrap_err();
+        faults::fail_directory_after_publishing(None);
+        let hint = error.hint.unwrap();
+        assert!(hint.contains(&format!("--id {generated}")), "{hint}");
+        let refused = reserve_hold_hash(&settings, &body, Uuid::new_v4()).unwrap_err();
+        assert!(refused.to_string().contains("already backs another"));
+        reserve_hold_hash(&settings, &body, generated).unwrap();
     }
 }
