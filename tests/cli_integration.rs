@@ -7697,6 +7697,39 @@ async fn documented_changes_describe_themselves_offline() {
     assert_changes_describe_offline(examples::doc_examples(), 19).await;
 }
 
+/// The hold example needs a preimage file, so the help makes the offline step that creates
+/// it come first and runs both on the profile that the settle example uses.
+#[test]
+fn receive_help_creates_the_preimage_file_right_before_the_hold_example() {
+    let dir = private_tempdir();
+    let output = human_process_at(dir.path(), "http://127.0.0.1:9")
+        .args(["payments", "receive", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let step = "voltage payments generate-preimage --output-file hold-1.preimage --execute";
+    let hold = "voltage payments receive --profile staging --wallet WALLET_ID --currency btc --kind bolt11hold --preimage-file hold-1.preimage";
+    let lines: Vec<&str> = help.lines().map(str::trim).collect();
+    let at = |prefix: &str| lines.iter().position(|line| line.starts_with(prefix));
+    let (step_at, hold_at) = (
+        at(step).expect("generate step"),
+        at(hold).expect("hold example"),
+    );
+    // Only the step's own comment sits between the two commands.
+    assert_eq!(hold_at, step_at + 2, "{help}");
+    assert!(lines[step_at + 1].starts_with('#'), "{help}");
+    let settle = human_process_at(dir.path(), "http://127.0.0.1:9")
+        .args(["payments", "settle", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(settle.stdout)
+            .unwrap()
+            .contains("settle PAYMENT_ID --profile staging")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn help_examples_describe_themselves_offline() {
     let dir = private_tempdir();
