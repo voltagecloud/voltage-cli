@@ -15,8 +15,8 @@ Amounts are decimals in the unit you name with `--unit` (`msats`, `sats`, `btc`,
 
 ## Promote a policy check
 
-Use `payments check` with an unquoted direct send. Omit `flow_preference`
-or set it to `"direct"`. Keep the JSON file and use `payments get` with
+Use `payments check` with an unquoted direct send. Omit `flow_preference`.
+Keep the JSON file and use `payments get` with
 its ID until the check is approved or fails. A check moves no funds.
 
 To send after approval, use `payments create` with the same JSON, ID,

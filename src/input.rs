@@ -740,12 +740,10 @@ pub(crate) fn validate_direct_check(body: &Value) -> Result<()> {
         || body.get("payment_kind").is_some()
         || !body["type"].is_string()
         || !body["data"].is_object()
-        || body
-            .get("flow_preference")
-            .is_some_and(|flow| flow != "direct")
+        || body.get("flow_preference").is_some()
     {
         return Err(Error::usage(
-            "Payment checks require an unquoted direct send. Omit quote_id and omit flow_preference or use direct.",
+            "Payment checks require an unquoted direct send. Omit quote_id and flow_preference.",
         ));
     }
     Ok(())

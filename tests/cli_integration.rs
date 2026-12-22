@@ -4043,7 +4043,7 @@ async fn ambiguous_payment_is_reconciled_by_reading_the_same_id_without_resubmis
 
 fn direct_send() -> Value {
     json!({"id":RESOURCE,"wallet_id":WALLET,"currency":"btc","type":"bolt11",
-        "data":{"payment_request":"invoice"},"flow_preference":"direct"})
+        "data":{"payment_request":"invoice"}})
 }
 
 fn approved_check() -> Value {
@@ -4126,10 +4126,11 @@ async fn promotion_requires_matching_scope_payload_and_approved_send_check() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn checks_reject_quotes_and_non_direct_flows_before_submission() {
+async fn checks_reject_quotes_and_flow_preferences_before_submission() {
     let (server, dir) = fixture().await;
     for (field, value) in [
         ("quote_id", json!(ORG)),
+        ("flow_preference", json!("direct")),
         ("flow_preference", json!("swap")),
         ("flow_preference", json!({"type":"swap","rail":"onchain"})),
         ("flow_preference", Value::Null),
@@ -4142,6 +4143,92 @@ async fn checks_reject_quotes_and_non_direct_flows_before_submission() {
             .code(2);
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_explicit_direct_check_cannot_be_promoted() {
+    use sha2::{Digest, Sha256};
+    let (server, dir) = checked_send().await;
+    let mut body = direct_send();
+    body["flow_preference"] = json!("direct");
+    let path = dir.path().join(format!("requests/{RESOURCE}.json"));
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("recovery");
+    legacy["request_sha256"] = json!(hex::encode(Sha256::digest(
+        serde_json::to_vec(&body).unwrap()
+    )));
+    let original = serde_json::to_vec(&legacy).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    let refused = payment_command(dir.path(), &server, "create", &body, ENV)
+        .assert()
+        .code(2);
+    assert!(stderr(&refused).contains("flow_preference"));
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupt_during_promotion_claim_never_posts() {
+    use std::{fs::File, os::fd::AsRawFd, process::Stdio, sync::mpsc};
+    let (server, dir) = checked_send().await;
+    let record = dir.path().join(format!("requests/{RESOURCE}.json"));
+    let (send, receive) = mpsc::channel();
+    respond_once(&server, route("GET", payment_path()), move |_: &Request| {
+        // Block the claim's reopen after approval. Poll the lease break instead of
+        // delivering SIGIO to the test process.
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(&record)
+            .unwrap();
+        // SAFETY: both commands take integer arguments on a live descriptor.
+        unsafe {
+            assert_eq!(
+                libc::fcntl(
+                    file.as_raw_fd(),
+                    libc::F_SETLEASE,
+                    libc::F_WRLCK as libc::c_int
+                ),
+                0
+            );
+            assert_eq!(libc::fcntl(file.as_raw_fd(), libc::F_SETOWN, 0), 0);
+        }
+        send.send(file).unwrap();
+        ok(approved_check())
+    })
+    .await;
+    let body = dir.path().join("send.json");
+    std::fs::write(&body, direct_send().to_string()).unwrap();
+    let report = dir.path().join("stderr");
+    let mut child = process_at(dir.path(), &server.uri())
+        .args(["payments", "create", "--org", ORG, "--env", ENV, "--data"])
+        .arg(format!("@{}", body.display()))
+        .stderr(Stdio::from(File::create(&report).unwrap()))
+        .spawn()
+        .unwrap();
+    let lease = receive.recv_timeout(Duration::from_secs(15)).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // SAFETY: F_GETLEASE has no third argument and the file stays open.
+        while unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_GETLEASE) }
+            == libc::F_WRLCK as libc::c_int
+        {
+            tokio::task::yield_now().await;
+        }
+        interrupt(&child);
+        while !std::fs::read_to_string(&report)
+            .unwrap()
+            .contains("Interrupted before any resource change was submitted")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(lease);
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    server.verify().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

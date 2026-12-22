@@ -12,12 +12,12 @@ use crate::{
     balance,
     cli::{ApiInvocation, BodySource, GlobalFlags, Origin, Requested, SettleFlags},
     config::{
-        API_URL, EXECUTE_VARIABLE, Scope, Settings, Source, new_private, private_dir, read_private,
-        read_secret, shell_word,
+        API_URL, EXECUTE_VARIABLE, Scope, Settings, Source, atomic_write, new_private, private_dir,
+        read_private, read_secret, shell_word,
     },
     dry_run, durable,
     error::{CredentialSources, ErrorDetail, ErrorKind, ResponseLimit},
-    input::{PaginationMode, Request, check_settlement},
+    input::{PaginationMode, Request, check_settlement, validate_direct_check},
     output::{Envelope, LiveScreen, NextStep, Outcome, Output},
     payment::{Currency, PaymentDirection, PaymentView, ReceiveKind, WaitProgress, WaitTarget},
     preimage::Preimage,
@@ -1164,8 +1164,15 @@ impl Call<'_> {
         }
         // Never hold the process lock over HTTP. Two callers may see approval,
         // but only one can consume the original check record.
-        let _lock = settings.lock(terminal).await?;
-        previous.claim_promotion(&settings.dir)?;
+        let lock = settings.lock(terminal).await?;
+        let dir = settings.dir.clone();
+        // Cancellation may leave a durable claim, but only this future can submit.
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            previous.claim_promotion(&dir)
+        })
+        .await
+        .map_err(|_| Error::usage("Payment promotion journal was interrupted"))??;
         Ok(Recovery::Promotion)
     }
 
@@ -1406,7 +1413,7 @@ impl JournalRecord {
             if self.operation == OperationId::CheckPayment
                 && next.operation == OperationId::CreatePayment
             {
-                crate::input::validate_direct_check(body)?;
+                validate_direct_check(body)?;
                 return Ok(JournalAction::CheckApproval(self));
             }
         }
@@ -1426,7 +1433,7 @@ impl JournalRecord {
         self.operation = OperationId::CreatePayment;
         self.recovery = Recovery::Promotion;
         self.created_at = auth::now();
-        crate::config::atomic_write(&path, &serde_json::to_vec(&self)?)
+        atomic_write(&path, &serde_json::to_vec(&self)?)
     }
 }
 
@@ -2647,7 +2654,7 @@ mod tests {
         let path = root.join(JOURNAL_DIR).join(format!("{id}.json"));
         let mut legacy: Value = serde_json::from_str(&read_private(&path).unwrap()).unwrap();
         legacy.as_object_mut().unwrap().remove("recovery");
-        crate::config::atomic_write(&path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        atomic_write(&path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
         let candidate = || {
             let JournalAction::CheckApproval(check) = record(OperationId::CreatePayment).unwrap()
             else {
