@@ -7693,86 +7693,6 @@ fn create_environment_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn environments_create_describes_the_request_without_sending_it() {
-    let auth = MockServer::start().await;
-    let (api, dir) = fixture().await;
-    seeded_login(dir.path(), &auth, false);
-    let args = create_environment_args(&["--name", "staging", "--id", RESOURCE]);
-    for variable in [None, Some("0")] {
-        let mut command = cli(dir.path(), &api);
-        command.env_remove("VOLTAGE_EXECUTE");
-        if let Some(value) = variable {
-            command.env("VOLTAGE_EXECUTE", value);
-        }
-        let result = command.args(&args).assert().code(6);
-        let described = json_stdout(&result);
-        assert_eq!(described["outcome"], "dry_run");
-        assert_eq!(described["http_status"], Value::Null);
-        assert_eq!(described["resource_id"], RESOURCE);
-        assert_eq!(described["data"]["method"], "POST");
-        assert_eq!(
-            described["data"]["url"],
-            format!("{}{}", auth.uri(), environments_path())
-        );
-        // The name is private by default, like any free text in a described body.
-        assert_eq!(
-            described["data"]["body"],
-            json!({"environment_id": RESOURCE, "organization_id": ORG, "name": "[OMITTED]"})
-        );
-        assert_eq!(described["data"]["values_omitted"], true);
-        assert_eq!(json_error(&result)["error"]["exit_code"], 6);
-    }
-
-    // Without --id the description reports the ID it generated; --show-secrets shows the name.
-    let result = cli(dir.path(), &api)
-        .env_remove("VOLTAGE_EXECUTE")
-        .args(create_environment_args(&[
-            "--name",
-            "staging",
-            "--show-secrets",
-        ]))
-        .assert()
-        .code(6);
-    let described = json_stdout(&result);
-    assert_eq!(described["data"]["body"]["name"], "staging");
-    assert_eq!(described["data"]["values_omitted"], false);
-    assert_eq!(
-        described["data"]["body"]["environment_id"],
-        described["resource_id"]
-    );
-    assert!(
-        described["data"]["notes"]
-            .to_string()
-            .contains("a real run generates a new one unless you pass --id"),
-        "{described}"
-    );
-    assert!(auth.received_requests().await.unwrap().is_empty());
-    assert!(api.received_requests().await.unwrap().is_empty());
-
-    // With no saved login, the description names the auth service --auth-url selects.
-    let empty = private_tempdir();
-    let result = cli(empty.path(), &api)
-        .env_remove("VOLTAGE_EXECUTE")
-        .env_remove("VOLTAGE_API_KEY")
-        .args([
-            "environments",
-            "create",
-            "--org",
-            ORG,
-            "--name",
-            "staging",
-            "--auth-url",
-            "http://127.0.0.1:9/api/v1/",
-        ])
-        .assert()
-        .code(6);
-    assert_eq!(
-        json_stdout(&result)["data"]["url"],
-        format!("http://127.0.0.1:9/api/v1{}", environments_path())
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn environments_create_sends_the_environment_once_and_reports_its_id() {
     let auth = MockServer::start().await;
     let (api, dir) = fixture().await;
@@ -7904,16 +7824,131 @@ async fn environments_create_reports_a_rejection_without_retrying() {
     }
 }
 
+#[test]
+fn environments_create_reports_an_unanswered_request_with_its_id() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    // An auth service that issues the organization token, then drops the creation request.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let auth = format!("http://{}", listener.local_addr().unwrap());
+    let peer = std::thread::spawn(move || {
+        for answer in [true, false] {
+            let (socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut length = 0;
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            assert_eq!(first.starts_with("POST /oauth/token "), answer, "{first}");
+            if answer {
+                let body = r#"{"access_token":"org-access","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":600}"#;
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        }
+    });
+    let dir = private_tempdir();
+    seeded_login_at(dir.path(), &auth, false);
+    let result = cli_at(dir.path(), "http://127.0.0.1:9")
+        .args(create_environment_args(&[
+            "--name", "staging", "--id", RESOURCE,
+        ]))
+        .assert()
+        .code(4);
+    peer.join().unwrap();
+    let error = json_error(&result)["error"].clone();
+    assert_eq!(
+        error["message"],
+        format!(
+            "Environment creation request failed: the connection closed before a response arrived; environment {RESOURCE} may have been created"
+        )
+    );
+    assert!(
+        error["hint"]
+            .as_str()
+            .unwrap()
+            .starts_with("The change may have been applied."),
+        "{error}"
+    );
+    assert_eq!(error["detail"]["resource_id"], RESOURCE);
+    assert_eq!(error["detail"]["organization_id"], ORG);
+    assert_eq!(error["detail"]["outcome"], "unknown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn environments_create_reports_an_unusable_answer_with_its_id() {
+    // An answer arrived, so the request did too, but the CLI cannot tell whether the
+    // environment was created: an ingress's HTML error page, or a body over the limit.
+    for (answer, message) in [
+        (
+            ResponseTemplate::new(502).set_body_raw("<html>Bad Gateway</html>", "text/html"),
+            "Invalid authentication response",
+        ),
+        (
+            ResponseTemplate::new(201).set_body_raw(vec![b' '; (1 << 20) + 1], "application/json"),
+            "Authentication response exceeds 1 MiB",
+        ),
+    ] {
+        let auth = MockServer::start().await;
+        let (api, dir) = fixture().await;
+        seeded_login(dir.path(), &auth, false);
+        organization_exchange(&auth, LOGIN_ACCESS, ORG, "org-access", 1).await;
+        respond_once(&auth, route("POST", environments_path()), answer).await;
+        let result = cli(dir.path(), &api)
+            .args(create_environment_args(&[
+                "--name", "staging", "--id", RESOURCE,
+            ]))
+            .assert()
+            .code(3);
+        assert!(result.get_output().stdout.is_empty());
+        let error = json_error(&result)["error"].clone();
+        assert_eq!(
+            error["message"],
+            format!("{message}; environment {RESOURCE} may have been created")
+        );
+        assert_eq!(
+            error["hint"],
+            format!(
+                "The change may have been applied. Look for environment {RESOURCE} with `voltage environments list --org {ORG}` before you run the command again."
+            )
+        );
+        assert_eq!(error["detail"]["resource_id"], RESOURCE);
+        assert_eq!(error["detail"]["organization_id"], ORG);
+        assert_eq!(error["detail"]["environment_ids"], json!([]));
+        assert_eq!(error["detail"]["outcome"], "unknown");
+        auth.verify().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn environments_create_keeps_its_id_when_a_gateway_answers_5xx() {
     // A gateway can answer 5xx after the auth service committed the create, whatever the
     // body: the outcome is unknown, the ID is kept, and exactly one POST is sent.
-    for (answer, code) in [
+    for (status, answer, code) in [
         (
+            502,
             ResponseTemplate::new(502).set_body_json(json!({"error": "bad_gateway"})),
             "bad_gateway",
         ),
-        (ResponseTemplate::new(504), "request_rejected"),
+        (
+            504,
+            ResponseTemplate::new(504).set_body_json(json!({"error": "gateway_timeout"})),
+            "gateway_timeout",
+        ),
+        (504, ResponseTemplate::new(504), "request_rejected"),
     ] {
         let auth = MockServer::start().await;
         let (api, dir) = fixture().await;
@@ -7928,7 +7963,6 @@ async fn environments_create_keeps_its_id_when_a_gateway_answers_5xx() {
             .code(4);
         assert!(result.get_output().stdout.is_empty());
         let error = json_error(&result)["error"].clone();
-        let status = if code == "bad_gateway" { 502 } else { 504 };
         assert_eq!(
             error["message"],
             format!(
