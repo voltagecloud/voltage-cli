@@ -1593,6 +1593,22 @@ mod tests {
     const ENV: &str = "22222222-2222-4222-8222-222222222222";
     const WALLET: &str = "33333333-3333-4333-8333-333333333333";
 
+    /// RUSTSEC-2026-0592 (`url` before 2.5.9) overflowed the stack on nested `blob:` URLs, and
+    /// RUSTSEC-2026-0650 (`serde_json` before 1.0.157) did on nested raw-value keys. Either
+    /// would abort the whole test process, so passing shows the locked versions are patched.
+    #[test]
+    fn hostile_nested_input_is_rejected_without_exhausting_the_stack() {
+        let nested = format!("{}https://example.com/", "blob:".repeat(10_000));
+        assert!(parse_origin(&nested).is_err());
+        let mut json = "1".to_owned();
+        for _ in 0..400 {
+            let text = format!("{}{json}{}", "[".repeat(120), "]".repeat(120));
+            let text = text.replace('\\', "\\u005c").replace('"', "\\u0022");
+            json = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let _ = serde_json::from_str::<serde_json::Value>(&json);
+    }
+
     mod examples {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
