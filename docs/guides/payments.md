@@ -115,6 +115,10 @@ The wait also stops on `completed`, `failed` or `expired`. Never settle a
 terminal payment. Use `--wait completed` to keep polling past acceptance.
 Older deployments that only report `receiving` cannot confirm acceptance.
 
+To find held payments, filter a list with `--statuses accepted`. Repeat the flag to
+include other statuses. The filter applies to receives; the backend rejects it with
+`--direction send`. No webhook is needed to see acceptance.
+
 If you operate a swap service, verify your settlement condition independently
 before releasing the other leg. Inspect the payment's `data.payment_request`,
 `data.payment_hash`, `data.expires_at` and `data.settlement_key`. Choose **one**

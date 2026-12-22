@@ -4408,6 +4408,49 @@ async fn cursor_pagination_is_the_default_and_carries_filters_across_pages() {
     server.verify().await;
 }
 
+/// `accepted` is a contract status (merged backend #2489), so `--statuses` takes it, once or
+/// repeated, and the help names it.
+#[tokio::test]
+async fn payments_list_filters_on_the_accepted_status() {
+    let (server, dir) = fixture().await;
+    server
+        .register(route("GET", payments_path()).respond_with(ok(
+            json!({"items": [], "offset": 0, "limit": 10, "total": 0}),
+        )))
+        .await;
+    for statuses in [&["accepted"][..], &["accepted", "completed"][..]] {
+        let mut command = cli(dir.path(), &server);
+        command.args(["payments", "list", "--org", ORG, "--env", ENV]);
+        for status in statuses {
+            command.args(["--statuses", status]);
+        }
+        command.assert().success();
+        let received = server.received_requests().await.unwrap();
+        let query: Vec<_> = received
+            .last()
+            .unwrap()
+            .url
+            .query_pairs()
+            .filter(|(name, _)| name == "statuses[]")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+        assert_eq!(query, *statuses);
+    }
+    for command in [["payments", "list"], ["payments", "summary"]] {
+        let help = cli(dir.path(), &server)
+            .args(command)
+            .arg("--help")
+            .assert()
+            .success();
+        assert!(stdout(&help).contains("accepted"), "{command:?}");
+    }
+    let bad = cli(dir.path(), &server)
+        .args(["payments", "list", "--statuses", "bogus"])
+        .assert()
+        .code(2);
+    assert!(stderr(&bad).contains("accepted"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn payment_check_filter_is_optional_and_survives_cursor_pages() {
     for value in [None, Some("true"), Some("false")] {
@@ -9095,6 +9138,18 @@ async fn settle_verifies_then_sends_only_an_id_and_the_encrypted_payload() {
         std::fs::read_to_string(dir.path().join(format!("settlements/{RESOURCE}.json"))).unwrap();
     assert!(kept.contains(body["payload"].as_str().unwrap()));
     assert_no_preimage(&[&sent], dir.path(), &requests);
+    // Acceptance is proven by reading the payment alone: no webhook is read or required.
+    let all = server.received_requests().await.unwrap();
+    assert!(
+        all.iter()
+            .all(|request| !request.url.path().contains("webhook"))
+    );
+    assert_eq!(
+        all.iter()
+            .filter(|request| request.method.as_str() == "GET")
+            .count(),
+        1
+    );
     server.verify().await;
 }
 
@@ -9189,6 +9244,98 @@ async fn an_unclear_result_is_retried_by_hand_with_identical_bytes() {
     server.verify().await;
 }
 
+/// A retained settlement for the same terms is reused only if it could be a request this CLI
+/// sealed: anything else is refused before any request, left byte for byte as it was, and the
+/// valid record still replays identically.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_retained_settlement_that_could_not_have_been_sealed_is_never_sent() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let hold = Hold::new();
+    mount_hold(&server, hold.payment()).await;
+    let failing =
+        ResponseTemplate::new(503).set_body_json(json!({"error": {"type": "unavailable"}}));
+    respond(
+        &server,
+        route("POST", settle_path()).and(header("x-api-key", ACCOUNT_KEY)),
+        in_order(vec![failing, accepted()]),
+        2,
+    )
+    .await;
+    settle(dir.path(), &server, &file, true).failure();
+    let record_path = dir.path().join(format!("settlements/{RESOURCE}.json"));
+    let good = std::fs::read_to_string(&record_path).unwrap();
+    let record: Value = serde_json::from_str(&good).unwrap();
+    let payload = record["payload"].as_str().unwrap();
+    let parts: Vec<&str> = payload.split('.').collect();
+    // The ciphertext length this CLI's claims serialize to: A256GCM keeps the plaintext length.
+    let sealed = jose_rs::base64url::decode(parts[3]).unwrap().len();
+    let encode = |bytes: &[u8]| jose_rs::base64url::encode(bytes);
+    let replaced = |index: usize, bytes: &[u8]| {
+        let mut parts = parts.clone();
+        let text = encode(bytes);
+        parts[index] = &text;
+        parts.join(".")
+    };
+    let header_of = |change: &dyn Fn(&mut Value)| {
+        let mut header: Value =
+            serde_json::from_slice(&jose_rs::base64url::decode(parts[0]).unwrap()).unwrap();
+        change(&mut header);
+        replaced(0, &serde_json::to_vec(&header).unwrap())
+    };
+    let malformed = [
+        "a.b.c.d.e".to_owned(),
+        "YQ.YQ.YQ.YQ.YQ".to_owned(),
+        header_of(&|h| h["kid"] = json!(ORG)),
+        header_of(&|h| h["alg"] = json!("RSA-OAEP")),
+        header_of(&|h| h["enc"] = json!("A128GCM")),
+        replaced(1, &[0; 383]),
+        replaced(2, &[0; 16]),
+        replaced(3, b""),
+        replaced(3, &[0]),
+        replaced(3, &vec![0; sealed - 1]),
+        replaced(3, &vec![0; sealed + 1]),
+        replaced(4, &[0; 15]),
+    ];
+    let journal = |dir: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir.join("requests"))
+            .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let journaled = journal(dir.path());
+    assert!(
+        !journaled.is_empty(),
+        "the failed first attempt was journaled"
+    );
+    for payload in malformed {
+        let mut bad = record.clone();
+        bad["payload"] = json!(payload);
+        let bad = serde_json::to_string(&bad).unwrap();
+        std::fs::write(&record_path, &bad).unwrap();
+        let refused = settle(dir.path(), &server, &file, true).code(2);
+        assert!(stderr(&refused).contains("not a retained settlement"));
+        assert!(
+            !stderr(&refused).contains(&"01".repeat(32)) && !stderr(&refused).contains(&payload)
+        );
+        assert_eq!(std::fs::read_to_string(&record_path).unwrap(), bad);
+        assert_eq!(posted(&server, "/settle").await.len(), 1, "{payload}");
+        assert_eq!(journal(dir.path()), journaled, "no journal for {payload}");
+    }
+    std::fs::write(&record_path, &good).unwrap();
+    let retried = settle(dir.path(), &server, &file, true).success();
+    let both = posted(&server, "/settle").await;
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].body, both[1].body);
+    assert_eq!(std::fs::read_to_string(&record_path).unwrap(), good);
+    assert_no_preimage(&[&retried], dir.path(), &both);
+    server.verify().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn settle_refuses_every_unproven_or_mismatched_hold_before_sending() {
@@ -9254,6 +9401,25 @@ async fn settle_refuses_every_unproven_or_mismatched_hold_before_sending() {
 fn with(mut value: Value, pointer: &str, replacement: Value) -> Value {
     *value.pointer_mut(pointer).unwrap() = replacement;
     value
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settle_requires_the_wallet_to_match_when_one_is_named() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let hold = Hold::new();
+    mount_hold(&server, hold.payment()).await;
+    let result = cli(dir.path(), &server)
+        .args(["payments", "settle", RESOURCE, "--org", ORG, "--env", ENV])
+        .args(["--wallet", RESOURCE, "--execute", "--preimage-file"])
+        .arg(&file)
+        .assert()
+        .code(2);
+    assert!(stderr(&result).contains("different wallet"));
+    assert!(posted(&server, "/settle").await.is_empty());
 }
 
 #[tokio::test]
