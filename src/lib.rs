@@ -13,6 +13,7 @@ pub mod config;
 mod context;
 mod dry_run;
 mod durable;
+mod environment;
 mod error;
 mod feedback;
 mod greeting;
