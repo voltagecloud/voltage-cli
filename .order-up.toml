@@ -1,0 +1,6 @@
+version = 2
+
+[stages.test]
+name = "Voltage CLI workspace tests"
+trigger = ["verification"]
+argv = ["cargo", "test", "--workspace", "--locked"]
