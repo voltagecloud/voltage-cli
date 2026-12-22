@@ -112,6 +112,9 @@ pub fn describe(
     if matches!(invocation.body, Some(BodySource::Raw(_))) {
         notes.push("The --data payload was read and validated; a real run reads it again.");
     }
+    if matches!(invocation.body, Some(BodySource::Settle(_))) {
+        notes.push("The preimage file was checked locally and its content is never shown. The id is a placeholder and the payload is not built: a real run checks for an accepted hold with a payment GET, then encrypts the preimage.");
+    }
     if operation.id.returns_one_time_secret() {
         notes.push("This operation returns a one-time secret; a real run requires --output-file PATH or --show-secrets.");
     }
@@ -222,7 +225,7 @@ fn shown(value: &Value) -> Option<Value> {
 fn generated_id(invocation: &ApiInvocation) -> bool {
     match &invocation.body {
         Some(BodySource::Friendly(flags)) => flags.generates_id(),
-        Some(BodySource::Raw(_)) | None => false,
+        Some(BodySource::Raw(_) | BodySource::Settle(_)) | None => false,
     }
 }
 

@@ -10,7 +10,7 @@ use crate::{
     Error, Result,
     cli::{
         ApiInvocation, BodySource, Filter, FriendlyFlags, PaymentFlags, QueryOverride, QuoteFlags,
-        UpdateWalletFlags, UpdateWebhookFlags, WalletFlags, WebhookFlags,
+        SettleFlags, UpdateWalletFlags, UpdateWebhookFlags, WalletFlags, WebhookFlags,
     },
     config::{InputSource, ORGANIZATION_HINT, Scope, WALLET_HINT, WEBHOOK_HINT},
     payment::{Amount, AmountUnit, Currency, Network, PaymentDirection, ReceiveKind},
@@ -88,7 +88,12 @@ impl Request {
             query,
             body,
             body_id,
-            resource_id: body_id.or(invocation.resource_id),
+            // A settlement names the payment, not its operation ID.
+            resource_id: if matches!(invocation.body, Some(BodySource::Settle(_))) {
+                invocation.resource_id
+            } else {
+                body_id.or(invocation.resource_id)
+            },
         })
     }
 
@@ -711,9 +716,22 @@ fn body(invocation: &ApiInvocation, scope: &Scope, raw: Option<Value>) -> Result
             return Err(Error::usage("The --data body was not read"));
         }
         (Some(BodySource::Friendly(flags)), _) => friendly_body(flags, invocation.alias, scope)?,
+        (Some(BodySource::Settle(flags)), _) => return settlement_preview(flags).map(Some),
     };
     check_payload(operation, invocation.alias, RawPayload(&body), scope)?;
     Ok(Some(body))
+}
+
+/// What a settlement shows before it is built: the file is checked and nothing is encrypted,
+/// because the payment is read only when the change is sent.
+fn settlement_preview(flags: &SettleFlags) -> Result<Value> {
+    Preimage::read(&flags.preimage_file)?;
+    Ok(serde_json::json!({"id": Uuid::new_v4(), "payload": "[ENCRYPTED WHEN SENT]"}))
+}
+
+/// The sealed settlement must be exactly the contract's `{id, payload}`.
+pub(crate) fn check_settlement(body: &Value) -> Result<()> {
+    hold::validate(OperationId::SettlePayment, RawPayload(body))
 }
 
 /// Facts the CLI relies on before sending any body, friendly or raw.

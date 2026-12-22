@@ -26,11 +26,6 @@ mod progress;
 mod qr;
 pub mod registry;
 pub mod secret;
-// The settle command that calls this arrives in the next change.
-#[cfg_attr(
-    not(all(test, unix)),
-    expect(dead_code, reason = "used by `payments settle` in the next change")
-)]
 mod settlement;
 mod startup;
 mod style;

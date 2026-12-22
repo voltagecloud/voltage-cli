@@ -64,7 +64,9 @@ Hold invoices need a secret that only you know. Create it first with
 `payments generate-preimage`. The command works offline, needs no account, and
 draws 32 bytes from the operating system's random source. `--output-file` names
 the new file. The file is readable only by you, is never overwritten, and holds
-the bytes as 64 hex digits. The command prints only the SHA-256 hash, so the
+the bytes as 64 hex digits and a newline. The CLI decodes the 64 digits to the 32
+bytes and takes the SHA-256 of those 32 bytes, never of the hex text or the
+newline. The command prints only the SHA-256 hash, so the
 preimage never reaches your terminal, logs or JSON output. Without `--execute`
 it only previews the path.
 
@@ -100,37 +102,61 @@ positive BTC or USD amount. USD credit lines require a matching, fresh quote
 (`--quote QUOTE_ID`), including when the invoice amount is in BTC. Omit
 `--description`. The policy check endpoint does not support holds.
 
-A ready invoice is available to share. The `receiving` status alone does not
-confirm a locked HTLC: an open and an accepted hold both read `receiving`, and
-HTTP 202 only queues work. Do not settle until you have verified that the hold was
-accepted. If you operate a swap service, verify your settlement condition
-independently before releasing the other leg. Inspect the payment's
-`data.payment_request`, `data.payment_hash`, `data.expires_at` and
-`data.settlement_key`. Choose **one** authorized action. Remove `--execute` for a
-local preview.
+A ready invoice is available to share. HTTP 202 only queues work. To check
+whether the payer's funds are held, poll the payment with your credential:
 
 ```sh
-# Settle with an encrypted envelope
-voltage payments settle PAYMENT_ID --profile staging --data @settle.json --execute
+voltage payments get PAYMENT_ID --profile staging --wait accepted
+```
+
+Check the returned status. `accepted` is nonterminal and the wallet has not
+been credited. A regular `bolt11` payment may go straight to `completed`.
+The wait also stops on `completed`, `failed` or `expired`. Never settle a
+terminal payment. Use `--wait completed` to keep polling past acceptance.
+Older deployments that only report `receiving` cannot confirm acceptance.
+
+If you operate a swap service, verify your settlement condition independently
+before releasing the other leg. Inspect the payment's `data.payment_request`,
+`data.payment_hash`, `data.expires_at` and `data.settlement_key`. Choose **one**
+authorized action. Remove `--execute` for a local preview.
+
+```sh
+# Settle: the CLI checks the hold, encrypts the preimage, and sends it once
+voltage payments settle PAYMENT_ID --profile staging --preimage-file hold-1.preimage --execute
 # Alternatively, cancel while the hold is open or accepted
 voltage payments cancel PAYMENT_ID --profile staging --execute
 ```
 
-Cancellation sends no request body. Its path names the payment and nothing else.
-For settlement, `settle.json` holds `{"id":"<fresh non-nil UUID>","payload":"<compact JWE>"}`.
-The `id` is the operation ID, and the encrypted context carries the same value as
-`operation_id`. Use the issued RSA-3072 key and the compact JWE v1 format with
-`RSA-OAEP-256` and `A256GCM`. The application encrypts the preimage before
-calling the CLI. Keep preimages out of arguments, request files, output and logs.
+`settle` never sends the preimage in clear text. Before it encrypts anything it
+reads the payment again with your credential, and it stops unless all of
+these hold:
 
-HTTP 202 queues the action. Read the payment again to confirm its final status.
-After a timeout, reconcile the original payment and operation IDs before taking
-any further action. Never retry with a new ID to resolve an uncertain result.
-For an ambiguous settlement, resend the same `id` and the same ciphertext.
+- the payment is a `bolt11hold` receive in your organization and environment (and
+  your `--wallet`, if you pass one), still `accepted`;
+- the SHA-256 of the preimage file equals `data.payment_hash`;
+- `data.settlement_key` is the supported key (`rsa_3072_spki`, purpose
+  `decryption`, `jwe_compact_v1`, version 1);
+- a new settlement has more than 60 seconds before the signed `data.expires_at`.
+  An identical retained request can be retried until that deadline.
 
-The settle and cancel request shapes follow the backend's pending contract
-change (the settlement `id` and a bodyless cancel). Check that the target
-deployment accepts them before you depend on them.
+It then encrypts the preimage and the bound IDs to the issued key as a compact JWE
+(`RSA-OAEP-256`, `A256GCM`) and sends only `{"id","payload"}`, where `id` is a fresh
+UUID that is also the encrypted `operation_id`. Cancellation sends no request body.
+
+Before it sends, the CLI keeps the exact request in `settlements/PAYMENT_ID.json`
+below its private configuration directory. The file holds the ID and the ciphertext,
+never the preimage. HTTP 202 only queues the settlement: read the payment until it
+is `completed`. After a timeout or an unclear result, read the payment first. If it
+is still `accepted`, run the same command again: it resends the identical ID and
+ciphertext, and the CLI never resubmits on its own. A second attempt with a changed
+scope, wallet, payment hash, key or expiry is refused until you reconcile it. For a deliberately
+corrected attempt, remove the retained file after you have confirmed that the first
+one did not settle.
+
+The settle and cancel request shapes (the settlement `id` and `payload`, and a
+bodyless cancel) follow the backend contract merged in backend
+[#2488](https://github.com/voltagecloud/backend/pull/2488) and
+[#2489](https://github.com/voltagecloud/backend/pull/2489).
 
 ## Choose a wallet for an invoice
 
@@ -149,7 +175,7 @@ Run a change without `--execute` to see exactly what it would send, then add `--
 
 ## Wait for a payment
 
-An accepted submission returns immediately with `outcome: accepted`. In human output, an accepted receive or quote then names the command that shows it, such as `voltage payments get PAYMENT_ID`. To wait, add `--wait ready` (the invoice or address exists) or `--wait completed` (the payment settled). Waiting polls the payment, starting quickly and backing off with jitter, and honors the API's retry hints. It tolerates a payment that is not visible yet and stops at `--timeout`, reporting the payment ID with exit code 5 so you can keep watching:
+An accepted submission returns immediately with `outcome: accepted`. In human output, an accepted receive or quote then names the command that shows it, such as `voltage payments get PAYMENT_ID`. To wait, add `--wait ready` (the invoice or address exists), `--wait accepted` (funds held), or `--wait completed` (the payment settled). Waiting polls the payment, starting quickly and backing off with jitter, and honors the API's retry hints. It tolerates a payment that is not visible yet and stops at `--timeout`, reporting the payment ID with exit code 5 so you can keep watching:
 
 ```sh
 voltage payments get PAYMENT_ID --profile prod --wait completed --timeout 120

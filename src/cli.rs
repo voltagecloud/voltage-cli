@@ -505,7 +505,7 @@ struct OriginFlags {
 
 #[derive(Debug, Args)]
 struct WaitFlags {
-    /// Wait for invoice readiness or payment completion
+    /// Wait for readiness, acceptance (uncredited), or completion. Terminal states stop any wait
     #[arg(long, value_enum, help_heading = "Waiting and presentation")]
     wait: Option<WaitTarget>,
 }
@@ -713,6 +713,15 @@ pub struct GeneratePreimageFlags {
     pub execute: bool,
 }
 
+/// `payments settle`: the request body is built and encrypted when the change is sent.
+#[derive(Debug, Args)]
+#[command(next_help_heading = "Settlement")]
+pub struct SettleFlags {
+    /// Private preimage file from `payments generate-preimage`. Its hash must match the payment's
+    #[arg(long, value_name = "PATH", required = true)]
+    pub preimage_file: PathBuf,
+}
+
 /// Body-building flags for the operations that offer them.
 #[derive(Debug)]
 pub enum FriendlyFlags {
@@ -745,6 +754,8 @@ pub enum BodySource {
     /// A complete JSON object, preserved byte for byte.
     Raw(InputSource),
     Friendly(FriendlyFlags),
+    /// `payments settle`: verified, encrypted, and retained when the change is sent.
+    Settle(SettleFlags),
 }
 
 /// One documented query filter and the values its generated flag received.
@@ -1000,13 +1011,14 @@ fn api_invocation(
     let wait = parse_if::<WaitFlags>(operation.id.supports_wait(), m)?;
     let watch = parse_if::<WatchFlags>(operation.id == OperationId::GetPayments, m)?;
     let invoice = parse_if::<InvoiceFlags>(operation.id.presents_invoice(), m)?;
-    let data = parse_if::<DataFlags>(operation.body, m)?;
+    let settles = operation.id == OperationId::SettlePayment;
+    let data = parse_if::<DataFlags>(operation.body && !settles, m)?;
     let body = match data {
         Some(DataFlags { data: Some(source) }) => Some(BodySource::Raw(source)),
         Some(DataFlags { data: None }) => {
             friendly_flags(operation.id, m)?.map(BodySource::Friendly)
         }
-        None => None,
+        None => parse_if::<SettleFlags>(settles, m)?.map(BodySource::Settle),
     };
     Ok(ApiInvocation {
         operation,
@@ -1282,19 +1294,28 @@ fn endpoint(mut cmd: ClapCommand, operation: &Operation, about: String) -> ClapC
         cmd = InvoiceFlags::augment_args(cmd);
     }
     if operation.body {
-        cmd = DataFlags::augment_args(cmd);
-        cmd = match operation.id {
-            OperationId::CreateWallet => WalletFlags::augment_args(cmd),
-            OperationId::UpdateWallet => UpdateWalletFlags::augment_args(cmd),
-            OperationId::CreatePayment => PaymentFlags::augment_args(cmd),
-            OperationId::RequestAQuote => QuoteFlags::augment_args(cmd),
-            OperationId::CreateWebhook => WebhookFlags::augment_args(cmd),
-            OperationId::UpdateWebhook => UpdateWebhookFlags::augment_args(cmd),
-            _ => cmd,
-        };
+        cmd = body_args(cmd, operation.id);
     }
     // Derived option groups apply their own doc comments as `about`, so the text goes last.
     cmd.about(about)
+}
+
+/// The flags that supply a body: `--data`, and the friendly flags the operation offers.
+/// A settlement takes no `--data`, since only the CLI may build and encrypt it.
+fn body_args(cmd: ClapCommand, id: OperationId) -> ClapCommand {
+    if id == OperationId::SettlePayment {
+        return SettleFlags::augment_args(cmd);
+    }
+    let cmd = DataFlags::augment_args(cmd);
+    match id {
+        OperationId::CreateWallet => WalletFlags::augment_args(cmd),
+        OperationId::UpdateWallet => UpdateWalletFlags::augment_args(cmd),
+        OperationId::CreatePayment => PaymentFlags::augment_args(cmd),
+        OperationId::RequestAQuote => QuoteFlags::augment_args(cmd),
+        OperationId::CreateWebhook => WebhookFlags::augment_args(cmd),
+        OperationId::UpdateWebhook => UpdateWebhookFlags::augment_args(cmd),
+        _ => cmd,
+    }
 }
 
 /// Human descriptions for generated groups. Endpoint descriptions still come from the
@@ -1340,6 +1361,9 @@ fn friendly_requirements(id: OperationId, command_name: &str) -> Option<&'static
         (OperationId::CreateWallet, "create") => Some(
             "Select one environment with --env or --profile, then pass --name, --credit-line, --network, and --limit.",
         ),
+        (OperationId::SettlePayment, _) => Some(
+            "Pass --preimage-file. A real run reads the payment, requires an accepted hold receive, checks the hash, issued key and signed expiry, encrypts the preimage to the issued key, keeps the exact request in the private configuration directory, and sends it once. Run it again after an uncertain result to resend the identical request. There is no --data: the CLI builds the body.",
+        ),
         (OperationId::TestWebhook, _) => Some(
             "Without --data, sends a test event: a new delivery_id and a payload of type test with event created.",
         ),
@@ -1362,13 +1386,15 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
   voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --wait ready --execute
   # Show the invoice as a QR code and wait until it is paid
   voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --qr --wait completed --execute
-  # Create a hold invoice from a private preimage file; only its hash is sent
-  voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11hold --preimage-file hold-1.preimage --amount 1000 --unit sats --wait ready --execute"
+  # Create the private preimage file first. This runs offline and prints only its hash
+  voltage payments generate-preimage --output-file hold-1.preimage --execute
+  # Create a hold invoice from that file; only its hash is sent
+  voltage payments receive --profile staging --wallet WALLET_ID --currency btc --kind bolt11hold --preimage-file hold-1.preimage --amount 1000 --unit sats --wait ready --execute"
         }
         (OperationId::SetHoldInvoicePreference, _) => "  # Send a preference file containing {\"enabled\":false} to opt out
   voltage payments hold-settings set WALLET_ID --scope wallet --profile staging --data @preference.json --execute",
-        (OperationId::SettlePayment, _) => "  # Submit a fresh id and an encrypted compact JWE payload
-  voltage payments settle PAYMENT_ID --profile staging --data @settle.json --execute",
+        (OperationId::SettlePayment, _) => "  # Settle an accepted hold: the CLI verifies it, encrypts the preimage, and sends it
+  voltage payments settle PAYMENT_ID --profile staging --preimage-file hold-1.preimage --execute",
         (OperationId::CancelPayment, _) => "  # Cancel an open or accepted hold; no request body
   voltage payments cancel PAYMENT_ID --profile staging --execute",
         (OperationId::CreatePayment, _) => {
@@ -1382,7 +1408,9 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
   voltage wallets get --profile prod"
         }
         (OperationId::GetPayment, _) => {
-            "  # Wait up to two minutes for a payment to settle
+            "  # Check the returned status. Only an accepted hold can be settled
+  voltage payments get PAYMENT_ID --profile staging --wait accepted
+  # Wait up to two minutes for a payment to settle
   voltage payments get PAYMENT_ID --profile prod --wait completed --timeout 120"
         }
         (OperationId::CheckPayment, _) => {

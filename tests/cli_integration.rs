@@ -5,6 +5,10 @@
 //! service. Payment waits poll with jittered backoff, so tests count requests only where the
 //! mocked response sequence makes the count deterministic.
 
+// Hold settlement tests need private preimage files, which exist only on Unix; their helpers
+// are unused where those tests are not built.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use assert_cmd::{Command, assert::Assert};
 use serde_json::{Value, json};
 use std::{
@@ -665,6 +669,10 @@ fn receive_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
     for op in OPERATIONS.iter() {
+        // Settlement reads the hold first and builds its own body; its tests follow below.
+        if op.id == OperationId::SettlePayment {
+            continue;
+        }
         // Return the mock server to its pool with a fresh Tokio task budget.
         tokio::task::yield_now().await;
         let (server, dir) = fixture().await;
@@ -689,8 +697,6 @@ async fn every_documented_operation_reaches_its_exact_route_and_auth_scheme() {
             .replace("{resource_id}", RESOURCE);
         let body = if op.id == OperationId::SetHoldInvoicePreference {
             json!({"enabled":false})
-        } else if op.id == OperationId::SettlePayment {
-            json!({"id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"})
         } else if op.id == OperationId::CreateWallet {
             json!({"id":RESOURCE,"environment_id":ENV,"line_of_credit_id":RESOURCE,"name":"wallet","network":"mutinynet","limit":0})
         } else {
@@ -7474,16 +7480,12 @@ fn placeholder(word: &str) -> &str {
 
 /// Request bodies for the files the documented and help `--data` examples name, just
 /// complete enough for local validation. A new `@FILE` in an example needs a body here.
-fn data_stubs() -> [(&'static str, Value); 10] {
+fn data_stubs() -> [(&'static str, Value); 9] {
     [
         (
             "payment.json",
             json!({"id": RESOURCE, "wallet_id": WALLET, "currency": "btc", "type": "bolt11",
                    "data": {"payment_request": EXAMPLE_INVOICE}}),
-        ),
-        (
-            "settle.json",
-            json!({"id":RESOURCE, "payload":"aA.Yg.Yw.ZA.ZQ"}),
         ),
         ("policies.json", json!({"max_active_hold_invoices":80})),
         ("preference.json", json!({"enabled":false})),
@@ -7650,6 +7652,39 @@ fn help_examples(dir: &Path) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn documented_changes_describe_themselves_offline() {
     assert_changes_describe_offline(examples::doc_examples(), 19).await;
+}
+
+/// The hold example needs a preimage file, so the help makes the offline step that creates
+/// it come first and runs both on the profile that the settle example uses.
+#[test]
+fn receive_help_creates_the_preimage_file_right_before_the_hold_example() {
+    let dir = private_tempdir();
+    let output = human_process_at(dir.path(), "http://127.0.0.1:9")
+        .args(["payments", "receive", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let step = "voltage payments generate-preimage --output-file hold-1.preimage --execute";
+    let hold = "voltage payments receive --profile staging --wallet WALLET_ID --currency btc --kind bolt11hold --preimage-file hold-1.preimage";
+    let lines: Vec<&str> = help.lines().map(str::trim).collect();
+    let at = |prefix: &str| lines.iter().position(|line| line.starts_with(prefix));
+    let (step_at, hold_at) = (
+        at(step).expect("generate step"),
+        at(hold).expect("hold example"),
+    );
+    // Only the step's own comment sits between the two commands.
+    assert_eq!(hold_at, step_at + 2, "{help}");
+    assert!(lines[step_at + 1].starts_with('#'), "{help}");
+    let settle = human_process_at(dir.path(), "http://127.0.0.1:9")
+        .args(["payments", "settle", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(settle.stdout)
+            .unwrap()
+            .contains("settle PAYMENT_ID --profile staging")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -8555,30 +8590,8 @@ async fn update_hold_limit_sets_and_resets_only_the_wallet_override() {
     server.verify().await;
 }
 
-#[tokio::test]
-async fn hold_actions_preview_without_sending_or_printing_payloads() {
-    let (server, dir) = fixture().await;
-    let args = [
-        "payments", "settle", RESOURCE, "--org", ORG, "--env", ENV, "--data", "-",
-    ];
-    let encrypted = "aa.bb.cc.private.dd";
-    let result = cli(dir.path(), &server)
-        .env_remove("VOLTAGE_EXECUTE")
-        .args(args)
-        .write_stdin(json!({"id":RESOURCE,"payload":encrypted}).to_string())
-        .assert()
-        .code(6);
-    assert_eq!(json_stdout(&result)["data"]["body"]["id"], RESOURCE);
-    assert!(!stdout(&result).contains(encrypted));
-    let result = cli(dir.path(), &server)
-        .args(args)
-        .write_stdin(json!({"id":RESOURCE,"preimage":"sensitive"}).to_string())
-        .assert()
-        .code(2);
-    assert!(!stdout(&result).contains("sensitive"));
-    assert!(!stderr(&result).contains("sensitive"));
-    assert!(server.received_requests().await.unwrap().is_empty());
-}
+/// The organization and environment flags most payment tests pass.
+const SCOPE: [&str; 4] = ["--org", ORG, "--env", ENV];
 
 /// A private directory for preimage files, which the CLI only trusts when it is closed to
 /// other users' writes.
@@ -8837,6 +8850,435 @@ async fn a_kept_preimage_file_is_not_used_until_its_directory_is_durable() {
     }
     receive().success();
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+// Hold settlement and cancellation
+
+const HOLD_PUBLIC_KEY: &str = include_str!("support/hold-key.pub.b64");
+const HOLD_PRIVATE_KEY: &str = include_str!("support/hold-key.pkcs8.hex");
+
+const KEY_ID: &str = "66666666-6666-4666-8666-666666666666";
+
+/// `seconds` since the epoch as `YYYY-MM-DDTHH:MM:SSZ`, the form the API signs.
+fn rfc3339(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Civil date from a day count (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// A synthetic accepted hold for the preimage of 32 bytes of 0x01, expiring in an hour.
+struct Hold {
+    expires_at: u64,
+    hash: String,
+}
+
+impl Hold {
+    fn new() -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            expires_at: unix_now() + 3600,
+            hash: hex::encode(Sha256::digest([1u8; 32])),
+        }
+    }
+
+    fn payment(&self) -> Value {
+        json!({"id": RESOURCE, "organization_id": ORG, "environment_id": ENV, "wallet_id": WALLET,
+            "type": "bolt11hold", "direction": "receive", "status": "accepted",
+            "data": {"payment_hash": self.hash, "expires_at": rfc3339(self.expires_at),
+                "settlement_key": {"key_id": KEY_ID, "key_spec": "rsa_3072_spki",
+                    "purpose": "decryption", "envelope_format": "jwe_compact_v1",
+                    "envelope_version": 1, "public_key": HOLD_PUBLIC_KEY}}})
+    }
+}
+
+fn settle_path() -> String {
+    format!("{}/settle", payment_path())
+}
+
+/// `payments settle` with the flags a real run needs, against `server`.
+fn settle(dir: &Path, server: &MockServer, preimage: &Path, execute: bool) -> Assert {
+    let mut command = cli(dir, server);
+    command
+        .env_remove("VOLTAGE_EXECUTE")
+        .args(["payments", "settle", RESOURCE, "--org", ORG, "--env", ENV])
+        .args(["--preimage-file"])
+        .arg(preimage);
+    if execute {
+        command.arg("--execute");
+    }
+    command.assert()
+}
+
+async fn mount_hold(server: &MockServer, payment: Value) {
+    server
+        .register(
+            route("GET", payment_path())
+                .and(header("x-api-key", ACCOUNT_KEY))
+                .respond_with(ok(payment)),
+        )
+        .await;
+}
+
+async fn posted(server: &MockServer, suffix: &str) -> Vec<wiremock::Request> {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST" && request.url.path().ends_with(suffix))
+        .collect()
+}
+
+/// No output, request, or file the command produced may contain the preimage's hex.
+fn assert_no_preimage(results: &[&Assert], config: &Path, requests: &[wiremock::Request]) {
+    let preimage = "01".repeat(32);
+    for result in results {
+        assert!(!stdout(result).contains(&preimage) && !stderr(result).contains(&preimage));
+    }
+    for request in requests {
+        assert!(!String::from_utf8_lossy(&request.body).contains(&preimage));
+    }
+    let mut pending = vec![config.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            match entry.file_type().unwrap().is_dir() {
+                true => pending.push(entry.path()),
+                false => assert!(
+                    !std::fs::read_to_string(entry.path())
+                        .unwrap_or_default()
+                        .contains(&preimage),
+                    "{}",
+                    entry.path().display()
+                ),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn payment_wait_reports_acceptance_or_the_actual_terminal_status() {
+    for (target, kind, initial, last) in [
+        ("accepted", "bolt11hold", "receiving", "accepted"),
+        ("completed", "bolt11hold", "accepted", "completed"),
+        ("accepted", "bolt11", "receiving", "completed"),
+        ("accepted", "bolt11hold", "receiving", "failed"),
+        ("accepted", "bolt11hold", "receiving", "expired"),
+    ] {
+        let (server, dir) = fixture().await;
+        let state = |status: &str| {
+            ok(json!({"id": RESOURCE, "direction":"receive", "type":kind, "status":status}))
+        };
+        respond(
+            &server,
+            route("GET", payment_path()).and(header("x-api-key", ACCOUNT_KEY)),
+            in_order(vec![state(initial), state(last)]),
+            2,
+        )
+        .await;
+        let result = cli(dir.path(), &server)
+            .args([
+                "payments",
+                "get",
+                RESOURCE,
+                "--wait",
+                target,
+                "--timeout",
+                "5",
+            ])
+            .args(SCOPE)
+            .assert();
+        if matches!(last, "failed" | "expired") {
+            let error = result.failure();
+            assert!(stderr(&error).contains(last), "{}", stderr(&error));
+        } else {
+            let output = json_stdout(&result.success());
+            assert_eq!(output["outcome"], last);
+            assert_eq!(output["data"]["status"], last);
+        }
+        server.verify().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settle_previews_offline_and_never_shows_the_payload_or_preimage() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let preview = settle(dir.path(), &server, &file, false).code(6);
+    let body = &json_stdout(&preview)["data"]["body"];
+    assert_eq!(body["payload"], "[OMITTED]");
+    assert!(body["id"].is_string());
+    assert_no_preimage(&[&preview], dir.path(), &[]);
+    assert!(!dir.path().join("settlements").exists());
+    assert!(server.received_requests().await.unwrap().is_empty());
+    // A bad file, a legacy flag, and a leftover --data all fail before any request.
+    std::fs::write(files.path().join("bad"), "short\n").unwrap();
+    settle(dir.path(), &server, &files.path().join("bad"), false).code(2);
+    let legacy = cli(dir.path(), &server)
+        .args([
+            "payments",
+            "settle",
+            RESOURCE,
+            "--accepted-delivery",
+            RESOURCE,
+        ])
+        .args(SCOPE)
+        .arg("--preimage-file")
+        .arg(&file)
+        .assert()
+        .code(2);
+    assert!(stderr(&legacy).contains("--accepted-delivery"));
+    cli(dir.path(), &server)
+        .args(["payments", "settle", RESOURCE, "--data", "-"])
+        .args(SCOPE)
+        .assert()
+        .code(2);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settle_verifies_then_sends_only_an_id_and_the_encrypted_payload() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let hold = Hold::new();
+    mount_hold(&server, hold.payment()).await;
+    respond_once(
+        &server,
+        route("POST", settle_path()).and(header("x-api-key", ACCOUNT_KEY)),
+        accepted(),
+    )
+    .await;
+    let sent = settle(dir.path(), &server, &file, true).success();
+    assert_eq!(json_stdout(&sent)["http_status"], 202);
+    let traffic = server.received_requests().await.unwrap();
+    assert_eq!(traffic.len(), 2);
+    assert_eq!(traffic[0].url.path(), payment_path());
+    assert_eq!(traffic[0].method.as_str(), "GET");
+    let requests = posted(&server, "/settle").await;
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        body.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["id", "payload"]
+    );
+    let plaintext = jose_rs::jwe::compact::decrypt(
+        &hex::decode(HOLD_PRIVATE_KEY).unwrap(),
+        body["payload"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&plaintext).unwrap(),
+        json!({"organization_id": ORG, "environment_id": ENV, "wallet_id": WALLET,
+            "payment_id": RESOURCE, "operation": "settle", "operation_id": body["id"],
+            "payment_hash": hold.hash, "key_id": KEY_ID, "operation_expires_at": hold.expires_at,
+            "preimage": "01".repeat(32)})
+    );
+    let kept =
+        std::fs::read_to_string(dir.path().join(format!("settlements/{RESOURCE}.json"))).unwrap();
+    assert!(kept.contains(body["payload"].as_str().unwrap()));
+    assert_no_preimage(&[&sent], dir.path(), &requests);
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupt_during_settlement_preflight_does_not_submit() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold.key");
+    write_preimage(&file);
+    let (responder, arrived) =
+        announced(ok(Hold::new().payment()).set_delay(Duration::from_secs(10)));
+    respond_once(&server, route("GET", payment_path()), responder).await;
+    interrupt_in_flight(
+        dir.path(),
+        &server,
+        &arrived,
+        &[
+            "payments",
+            "settle",
+            RESOURCE,
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--preimage-file",
+            file.to_str().unwrap(),
+            "--execute",
+        ],
+    )
+    .await;
+    assert!(posted(&server, "/settle").await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unclear_result_is_retried_by_hand_with_identical_bytes() {
+    let (server, dir) = fixture().await;
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let hold = Hold::new();
+    respond(
+        &server,
+        route("GET", payment_path()).and(header("x-api-key", ACCOUNT_KEY)),
+        in_order(vec![
+            ok(hold.payment()),
+            ok(hold.payment()),
+            ok(with(hold.payment(), "/wallet_id", json!(ORG))),
+            ok(with(
+                hold.payment(),
+                "/data/settlement_key/public_key",
+                json!("AAAA"),
+            )),
+            ok(with(
+                hold.payment(),
+                "/data/settlement_key/public_key",
+                json!("invalid"),
+            )),
+            ok(with(hold.payment(), "/status", json!("completed"))),
+        ]),
+        6,
+    )
+    .await;
+    let failing =
+        ResponseTemplate::new(503).set_body_json(json!({"error": {"type": "unavailable"}}));
+    respond(
+        &server,
+        route("POST", settle_path()).and(header("x-api-key", ACCOUNT_KEY)),
+        in_order(vec![failing, accepted()]),
+        2,
+    )
+    .await;
+    let failed = settle(dir.path(), &server, &file, true).failure();
+    let first = posted(&server, "/settle").await;
+    assert_eq!(
+        first.len(),
+        1,
+        "a failed settlement is never resubmitted on its own"
+    );
+    let retried = settle(dir.path(), &server, &file, true).success();
+    for _ in 0..3 {
+        let changed = settle(dir.path(), &server, &file, true).code(2);
+        assert!(stderr(&changed).contains("different terms"));
+    }
+    let completed = settle(dir.path(), &server, &file, true).code(2);
+    assert!(stderr(&completed).contains("status must be accepted"));
+    let both = posted(&server, "/settle").await;
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].body, both[1].body);
+    assert_no_preimage(&[&failed, &retried], dir.path(), &both);
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settle_refuses_every_unproven_or_mismatched_hold_before_sending() {
+    let files = preimage_dir();
+    let file = files.path().join("hold-1.preimage");
+    write_preimage(&file);
+    let wrong_file = files.path().join("other.preimage");
+    std::fs::write(&wrong_file, format!("{}\n", "02".repeat(32))).unwrap();
+    std::fs::set_permissions(
+        &wrong_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let hold = Hold::new();
+    let soon = unix_now() + 30;
+    let mut unscoped = hold.payment();
+    unscoped.as_object_mut().unwrap().remove("organization_id");
+    let mut cases: Vec<(&str, Value, &Path)> = vec![
+        ("missing scope", unscoped, &file),
+        ("wrong hash", hold.payment(), &wrong_file),
+    ];
+    for (name, pointer, value) in [
+        ("missing wallet", "/wallet_id", json!(null)),
+        ("other scope", "/environment_id", json!(ORG)),
+        ("not a hold", "/type", json!("bolt11")),
+        ("no key", "/data/settlement_key", json!(null)),
+        (
+            "key spec",
+            "/data/settlement_key/key_spec",
+            json!("rsa_2048_spki"),
+        ),
+        ("bad key", "/data/settlement_key/public_key", json!("AAAA")),
+        ("near expiry", "/data/expires_at", json!(rfc3339(soon))),
+        (
+            "lax expiry",
+            "/data/expires_at",
+            json!("2099-01-01T00:00:00+00:00"),
+        ),
+        ("wrong payment", "/id", json!(ORG)),
+        ("wrong direction", "/direction", json!("send")),
+    ] {
+        cases.push((name, with(hold.payment(), pointer, value), &file));
+    }
+    for status in ["receiving", "future", "failed", "expired", "completed"] {
+        cases.push((
+            status,
+            with(hold.payment(), "/status", json!(status)),
+            &file,
+        ));
+    }
+    for (name, payment, preimage) in cases {
+        let (server, dir) = fixture().await;
+        mount_hold(&server, payment).await;
+        let result = settle(dir.path(), &server, preimage, true).code(2);
+        let requests = server.received_requests().await.unwrap();
+        assert!(posted(&server, "/settle").await.is_empty(), "{name}");
+        let kept = dir.path().join(format!("settlements/{RESOURCE}.json"));
+        assert!(!kept.exists(), "{name}");
+        assert_no_preimage(&[&result], dir.path(), &requests);
+    }
+}
+
+fn with(mut value: Value, pointer: &str, replacement: Value) -> Value {
+    *value.pointer_mut(pointer).unwrap() = replacement;
+    value
+}
+
+#[tokio::test]
+async fn cancel_sends_no_body_and_previews_without_sending() {
+    let (server, dir) = fixture().await;
+    let cancel = |execute: bool| {
+        let mut command = cli(dir.path(), &server);
+        command
+            .env_remove("VOLTAGE_EXECUTE")
+            .args(["payments", "cancel", RESOURCE, "--org", ORG, "--env", ENV]);
+        if execute {
+            command.arg("--execute");
+        }
+        command.assert()
+    };
+    let preview = cancel(false).code(6);
+    assert!(json_stdout(&preview)["data"]["body"].is_null());
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let cancel_path = format!("{}/cancel", payment_path());
+    respond_once(&server, route("POST", cancel_path), accepted()).await;
+    let sent = cancel(true).success();
+    assert_eq!(json_stdout(&sent)["http_status"], 202);
+    let requests = posted(&server, "/cancel").await;
+    assert!(requests[0].body.is_empty());
+    server.verify().await;
 }
 
 /// A reservation that cannot be made durable stops the command before any request, and a

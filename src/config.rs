@@ -289,7 +289,7 @@ impl<'a> From<&'a Credential> for StoredCredentialRef<'a> {
 }
 
 /// The organization, environments, and resources a command acts on.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Scope {
     pub org: Option<Uuid>,
     pub envs: Vec<Uuid>,

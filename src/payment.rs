@@ -18,6 +18,8 @@ use uuid::Uuid;
 pub enum WaitTarget {
     /// The payer-facing invoice or address exists.
     Ready,
+    /// Funds are held but uncredited. A payment can complete directly.
+    Accepted,
     /// The payment settled.
     Completed,
 }
@@ -26,6 +28,7 @@ impl WaitTarget {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ready => "ready",
+            Self::Accepted => "accepted",
             Self::Completed => "completed",
         }
     }
@@ -185,6 +188,7 @@ pub enum Network {
 pub enum PaymentStatus {
     Sending,
     Receiving,
+    Accepted,
     Approved,
     Generating,
     Expired,
@@ -201,6 +205,7 @@ impl PaymentStatus {
             Self::Generating => "generating",
             Self::Expired => "expired",
             Self::Failed => "failed",
+            Self::Accepted => "accepted",
             Self::Completed => "completed",
         }
     }
@@ -326,11 +331,17 @@ impl PaymentView {
         match self.status.as_ref().and_then(StatusText::known) {
             Some(PaymentStatus::Failed | PaymentStatus::Expired) => WaitProgress::Unsuccessful,
             Some(PaymentStatus::Completed) => WaitProgress::Reached(Outcome::Completed),
-            Some(PaymentStatus::Receiving) if until == WaitTarget::Ready && self.is_ready() => {
+            Some(PaymentStatus::Accepted) if until == WaitTarget::Accepted => {
+                WaitProgress::Reached(Outcome::Accepted)
+            }
+            Some(PaymentStatus::Receiving | PaymentStatus::Accepted)
+                if until == WaitTarget::Ready && self.is_ready() =>
+            {
                 WaitProgress::Reached(Outcome::Ready)
             }
             Some(
                 PaymentStatus::Sending
+                | PaymentStatus::Accepted
                 | PaymentStatus::Receiving
                 | PaymentStatus::Approved
                 | PaymentStatus::Generating,
