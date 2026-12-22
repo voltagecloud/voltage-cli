@@ -4041,6 +4041,298 @@ async fn ambiguous_payment_is_reconciled_by_reading_the_same_id_without_resubmis
     server.verify().await;
 }
 
+fn direct_send() -> Value {
+    json!({"id":RESOURCE,"wallet_id":WALLET,"currency":"btc","type":"bolt11",
+        "data":{"payment_request":"invoice"}})
+}
+
+fn approved_check() -> Value {
+    json!({"id":RESOURCE,"direction":"send","status":"approved","check_only":true})
+}
+
+fn payment_command(
+    dir: &Path,
+    server: &MockServer,
+    verb: &str,
+    body: &Value,
+    env: &str,
+) -> Command {
+    let mut cmd = cli(dir, server);
+    cmd.args(["payments", verb, "--org", ORG, "--env", env, "--data", "-"])
+        .write_stdin(body.to_string());
+    cmd
+}
+
+async fn checked_send() -> (MockServer, TempDir) {
+    let (server, dir) = fixture().await;
+    respond_once(
+        &server,
+        route("POST", format!("{}/check", payments_path())),
+        accepted(),
+    )
+    .await;
+    payment_command(dir.path(), &server, "check", &direct_send(), ENV)
+        .assert()
+        .success();
+    (server, dir)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promotion_requires_matching_scope_payload_and_approved_send_check() {
+    let (server, dir) = checked_send().await;
+    let mut changed = direct_send();
+    changed["data"]["payment_request"] = json!("different");
+    payment_command(dir.path(), &server, "create", &changed, ENV)
+        .assert()
+        .code(2);
+    payment_command(dir.path(), &server, "create", &direct_send(), WALLET)
+        .assert()
+        .code(2);
+    let record = dir.path().join(format!("requests/{RESOURCE}.json"));
+    let original = std::fs::read(&record).unwrap();
+    let mut missing = approved_check();
+    missing.as_object_mut().unwrap().remove("check_only");
+    let mut reads = vec![ok(missing), ResponseTemplate::new(503)];
+    for (field, value) in [
+        ("id", json!(ORG)),
+        ("status", json!("failed")),
+        ("direction", json!("receive")),
+        ("check_only", json!(false)),
+        ("check_only", Value::Null),
+    ] {
+        let mut invalid = approved_check();
+        invalid[field] = value;
+        reads.push(ok(invalid));
+    }
+    let count = reads.len() as u64;
+    respond(
+        &server,
+        route("GET", payment_path()),
+        in_order(reads),
+        count,
+    )
+    .await;
+    for _ in 0..count {
+        payment_command(dir.path(), &server, "create", &direct_send(), ENV)
+            .assert()
+            .failure();
+        assert_eq!(std::fs::read(&record).unwrap(), original);
+    }
+    assert_eq!(
+        server.received_requests().await.unwrap().len() as u64,
+        1 + count
+    );
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checks_reject_quotes_and_flow_preferences_before_submission() {
+    let (server, dir) = fixture().await;
+    for (field, value) in [
+        ("quote_id", json!(ORG)),
+        ("flow_preference", json!("direct")),
+        ("flow_preference", json!("swap")),
+        ("flow_preference", json!({"type":"swap","rail":"onchain"})),
+        ("flow_preference", Value::Null),
+        ("payment_kind", json!("bolt11")),
+    ] {
+        let mut body = direct_send();
+        body[field] = value;
+        payment_command(dir.path(), &server, "check", &body, ENV)
+            .assert()
+            .code(2);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_explicit_direct_check_cannot_be_promoted() {
+    use sha2::{Digest, Sha256};
+    let (server, dir) = checked_send().await;
+    let mut body = direct_send();
+    body["flow_preference"] = json!("direct");
+    let path = dir.path().join(format!("requests/{RESOURCE}.json"));
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("recovery");
+    legacy["request_sha256"] = json!(hex::encode(Sha256::digest(
+        serde_json::to_vec(&body).unwrap()
+    )));
+    let original = serde_json::to_vec(&legacy).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    let refused = payment_command(dir.path(), &server, "create", &body, ENV)
+        .assert()
+        .code(2);
+    assert!(stderr(&refused).contains("flow_preference"));
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupt_during_promotion_claim_never_posts() {
+    use std::{fs::File, os::fd::AsRawFd, process::Stdio, sync::mpsc};
+    let (server, dir) = checked_send().await;
+    let record = dir.path().join(format!("requests/{RESOURCE}.json"));
+    let (send, receive) = mpsc::channel();
+    respond_once(&server, route("GET", payment_path()), move |_: &Request| {
+        // Block the claim's reopen after approval. Poll the lease break instead of
+        // delivering SIGIO to the test process.
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(&record)
+            .unwrap();
+        // SAFETY: both commands take integer arguments on a live descriptor.
+        unsafe {
+            assert_eq!(
+                libc::fcntl(
+                    file.as_raw_fd(),
+                    libc::F_SETLEASE,
+                    libc::F_WRLCK as libc::c_int
+                ),
+                0
+            );
+            assert_eq!(libc::fcntl(file.as_raw_fd(), libc::F_SETOWN, 0), 0);
+        }
+        send.send(file).unwrap();
+        ok(approved_check())
+    })
+    .await;
+    let body = dir.path().join("send.json");
+    std::fs::write(&body, direct_send().to_string()).unwrap();
+    let report = dir.path().join("stderr");
+    let mut child = process_at(dir.path(), &server.uri())
+        .args(["payments", "create", "--org", ORG, "--env", ENV, "--data"])
+        .arg(format!("@{}", body.display()))
+        .stderr(Stdio::from(File::create(&report).unwrap()))
+        .spawn()
+        .unwrap();
+    let lease = receive.recv_timeout(Duration::from_secs(15)).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // SAFETY: F_GETLEASE has no third argument and the file stays open.
+        while unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_GETLEASE) }
+            == libc::F_WRLCK as libc::c_int
+        {
+            tokio::task::yield_now().await;
+        }
+        interrupt(&child);
+        while !std::fs::read_to_string(&report)
+            .unwrap()
+            .contains("Interrupted before any resource change was submitted")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(lease);
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_promotions_persist_intent_before_one_post_and_refuse_replay() {
+    let (server, dir) = checked_send().await;
+    route("GET", payment_path())
+        .respond_with(ok(approved_check()))
+        .expect(1..=2)
+        .mount(&server)
+        .await;
+    let record = dir.path().join(format!("requests/{RESOURCE}.json"));
+    respond_once(
+        &server,
+        route("POST", payments_path()),
+        move |request: &Request| {
+            let saved: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            assert_eq!(saved["recovery"], "promotion");
+            assert_eq!(request.body_json::<Value>().unwrap(), direct_send());
+            accepted()
+        },
+    )
+    .await;
+    let run = || payment_command(dir.path(), &server, "create", &direct_send(), ENV).assert();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(run);
+        let second = run();
+        let first = first.join().unwrap();
+        let mut codes = [
+            first.get_output().status.code(),
+            second.get_output().status.code(),
+        ];
+        codes.sort();
+        assert_eq!(codes, [Some(0), Some(2)]);
+    });
+    for verb in ["create", "check"] {
+        let refused = payment_command(dir.path(), &server, verb, &direct_send(), ENV)
+            .assert()
+            .code(2);
+        assert!(stderr(&refused).contains("already have been submitted"));
+    }
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_promotion_keeps_intent_and_does_not_retry() {
+    let (server, dir) = checked_send().await;
+    respond_once(&server, route("GET", payment_path()), ok(approved_check())).await;
+    respond_once(
+        &server,
+        route("POST", payments_path()),
+        ResponseTemplate::new(409),
+    )
+    .await;
+    payment_command(dir.path(), &server, "create", &direct_send(), ENV)
+        .assert()
+        .failure();
+    payment_command(dir.path(), &server, "create", &direct_send(), ENV)
+        .assert()
+        .code(2);
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_promotion_requires_explicit_same_id_ordinary_send() {
+    let promoted = json!({"id":RESOURCE,"direction":"send","check_only":false,"status":"sending"});
+    for projection in [
+        approved_check(),
+        json!({"id":RESOURCE,"direction":"send"}),
+        json!({"id":RESOURCE,"direction":"send","check_only":null}),
+        json!({"id":RESOURCE,"direction":"send","check_only":"false"}),
+        json!({"id":RESOURCE,"direction":"receive","check_only":false}),
+        json!({"id":RESOURCE,"check_only":false}),
+        json!({"id":ORG,"direction":"send","check_only":false}),
+        promoted.clone(),
+    ] {
+        let (server, dir) = checked_send().await;
+        respond(
+            &server,
+            route("GET", payment_path()),
+            in_order(vec![ok(approved_check()), ok(projection.clone())]),
+            2,
+        )
+        .await;
+        respond_once(
+            &server,
+            route("POST", payments_path()),
+            accepted().set_delay(Duration::from_secs(3)),
+        )
+        .await;
+        let result = payment_command(dir.path(), &server, "create", &direct_send(), ENV)
+            .args(["--timeout", "1"])
+            .assert();
+        if projection == promoted {
+            assert_eq!(json_stdout(&result.success())["outcome"], "accepted");
+        } else {
+            assert!(stderr(&result.code(4)).contains(RESOURCE));
+        }
+        payment_command(dir.path(), &server, "create", &direct_send(), ENV)
+            .assert()
+            .code(2);
+        server.verify().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn waiting_for_a_payment_tolerates_an_initial_missing_projection() {
     let (server, dir) = fixture().await;

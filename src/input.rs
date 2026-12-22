@@ -734,6 +734,21 @@ pub(crate) fn check_settlement(body: &Value) -> Result<()> {
     hold::validate(OperationId::SettlePayment, RawPayload(body))
 }
 
+/// Also validate older journal entries written before checks were restricted.
+pub(crate) fn validate_direct_check(body: &Value) -> Result<()> {
+    if body.get("quote_id").is_some()
+        || body.get("payment_kind").is_some()
+        || !body["type"].is_string()
+        || !body["data"].is_object()
+        || body.get("flow_preference").is_some()
+    {
+        return Err(Error::usage(
+            "Payment checks require an unquoted direct send. Omit quote_id and flow_preference.",
+        ));
+    }
+    Ok(())
+}
+
 /// Facts the CLI relies on before sending any body, friendly or raw.
 fn check_payload(
     operation: &Operation,
@@ -742,9 +757,10 @@ fn check_payload(
     scope: &Scope,
 ) -> Result<()> {
     hold::validate(operation.id, payload)?;
-    if let Some(id) = payload.text("id") {
-        parse_uuid(id)?;
+    if operation.id == OperationId::CheckPayment {
+        validate_direct_check(payload.0)?;
     }
+    let id = payload.uuid("id")?;
     if operation.id.requires_wallet_in_body() {
         let wallet = payload
             .uuid("wallet_id")?
@@ -764,7 +780,7 @@ fn check_payload(
         }
     }
     if operation.id.takes_payment_payload() {
-        if payload.text("id").is_none() {
+        if id.is_none() {
             return Err(Error::usage(
                 "The complete payment payload requires an id; generate one once and retain it for reconciliation",
             ));
