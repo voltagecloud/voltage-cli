@@ -39,3 +39,14 @@ fi
 "$smoke/$name/$binary" --version
 "$smoke/$name/$binary" payments send --help >/dev/null
 "$smoke/$name/$binary" completions zsh >/dev/null
+# The hold commands are packaged: their help names the offline preimage step and the preimage
+# file that settle reads. Capture each help first, so grep never closes a pipe on the binary.
+help=$("$smoke/$name/$binary" payments generate-preimage --help)
+grep -q -- '--output-file' <<<"$help"
+grep -q -- '--execute' <<<"$help"
+help=$("$smoke/$name/$binary" payments settle --help)
+grep -q -- '--preimage-file' <<<"$help"
+if grep -Eq '^ +--data( |$)' <<<"$help"; then
+  echo "settle --help still lists a --data option" >&2
+  exit 1
+fi

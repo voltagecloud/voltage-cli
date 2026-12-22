@@ -4,22 +4,28 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 ## Unreleased
 
+Version 0.3.0 will release these changes. Its date is set when it ships.
+
+### Hold invoices
+
 - `payments list --statuses accepted` (alone or repeated with other statuses) and `payments summary --statuses accepted` filter on the new `accepted` receive status, which a hold reports between `receiving` and `completed`. The backend rejects it together with `--direction send`.
 - `payments generate-preimage --output-file PATH --execute` creates a private, never-overwritten file with 32 random bytes for a hold invoice, offline, and prints only its SHA-256 hash. `payments receive --kind bolt11hold --preimage-file PATH` sends that hash, never the preimage. A preview writes nothing. Hold preimage files are refused on native Windows, where owner-only files cannot be guaranteed; use WSL. The preimage file and the payment hash record are flushed to disk, with their directories, before a hash is shown or a request is sent.
 - `payments get PAYMENT_ID --wait accepted` stops on acceptance or a terminal status. `--wait completed` continues past acceptance.
 - `payments cancel` sends no request body. `payments settle PAYMENT_ID --preimage-file PATH` replaces `--data`: it checks the hold, the preimage hash, the issued key, the signed expiry and the authenticated payment status (`accepted`), encrypts the preimage (compact JWE, RSA-OAEP-256 with A256GCM), keeps the exact request, and sends only `{id, payload}`. Run it again after an uncertain result to resend the identical request.
+- Set a wallet's hold limit above 100 with `wallets policies update`. Any positive 32-bit unsigned integer is valid. Send null to restore the 1,000-invoice default.
+- Check hold expiry (1–7200 seconds) and wallet capacity before submitting. Use `payments hold-settings get` and `set` to manage wallet and credit line preferences on supported deployments.
+- Create fixed hold invoices with `payments receive --kind bolt11hold --payment-hash HASH`, then use `payments settle` with an encrypted body or `payments cancel` on supported deployments. Added `wallets summary` from the same API snapshot.
+
+### Security
 
 - Security: update `serde_json` to 1.0.157 and `url` to 2.5.9, which fix RUSTSEC-2026-0592 (stack overflow on nested `blob:` URLs, reachable through `--origin`), RUSTSEC-2026-0650 (stack overflow parsing hostile JSON), and RUSTSEC-2026-0649 and RUSTSEC-2026-0659 (not reachable in this CLI).
-- Set a wallet's hold limit above 100 with `wallets policies update`. Any positive 32-bit unsigned integer is valid. Send null to restore the 1,000-invoice default.
+- `ctutils` 0.4.5, whose constant-time comparisons no longer branch on secret values (RUSTSEC-2026-0385). It reaches the CLI through `sha2` and `digest`.
 
-- Check hold expiry (1–7200 seconds) and wallet capacity before submitting. Use `payments hold-settings get` and `set` to manage wallet and credit line preferences on supported deployments.
-
-- Create fixed hold invoices with `payments receive --kind bolt11hold --payment-hash HASH`, then use `payments settle` with an encrypted body or `payments cancel` on supported deployments. Added `wallets summary` from the same API snapshot.
+### Other changes
 
 - `voltage context --format env` prints the effective organization, environment, and wallet as `VOLTAGE_*` dotenv lines, the names the `voltage-api` agent skill's helper reads, so a profile's scope can be handed to it. It leaves out unset values, never prints a credential, and fails with exit code 2 when more than one environment is selected.
 - A command that ignores a set `VOLTAGE_*` variable, because `--profile` or a flag such as `--wallet` takes precedence, says so on stderr with one `warning:` line per variable, even with `--quiet`. Before, only `voltage context` reported it, so the CLI and a tool that lets the variable win could act on different wallets in one shell. Stdout is unchanged. `auth import-key` and `profiles create`, which save what their flags name, do not warn about the flags they were given.
 - `organizations list`, `environments list`, and `profiles list` accept `--all` and ignore it, like the other lists that return every item at once. Before, they rejected it.
-- `ctutils` 0.4.5, whose constant-time comparisons no longer branch on secret values (RUSTSEC-2026-0385). It reaches the CLI through `sha2` and `digest`.
 - Filter `payments list` with `--check-only true|false`, and `wallets ledger list` with `--event-type adjustment`, from the refreshed API contract. Omit `--event-type` for payment ledger entries. Filters carry across pagination.
 - `webhooks test WEBHOOK_ID` without `--data` sends a test event, with a new `delivery_id` and a payload of type `test` and event `created`. Before, it failed with "This operation requires --data". `--data` still sends your own payload.
 - A list that returns every item in one response, such as `wallets list`, accepts `--all` and ignores it, because there are no more pages. Before, it rejected `--all`. `--all` still pages through lists that take `--limit`.
