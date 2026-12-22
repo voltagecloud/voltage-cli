@@ -4,6 +4,7 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 ## Unreleased
 
+- Promote an approved payment check using its original payment ID, request body, and scope. Recovery no longer mistakes the original check for an accepted send. A body with `flow_preference` is refused, because the service drops it from checks.
 - Set a wallet's hold limit above 100 with `wallets policies update`. Any positive 32-bit unsigned integer is valid. Send null to restore the 1,000-invoice default.
 
 - Check hold expiry (1–7200 seconds) and wallet capacity before submitting. Use `payments hold-settings get` and `set` to manage wallet and credit line preferences on supported deployments.
