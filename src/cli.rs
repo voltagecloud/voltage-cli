@@ -18,6 +18,7 @@ use crate::{
 };
 use clap::{
     Arg, ArgAction, ArgMatches, Args, Command as ClapCommand, FromArgMatches, Subcommand,
+    ValueEnum,
     builder::{PossibleValuesParser, TypedValueParser},
     error::ErrorKind,
 };
@@ -31,6 +32,9 @@ use std::{
 use uuid::Uuid;
 
 /// Friendly payment commands beside `create_payment`'s generated command.
+/// The one `payments` subcommand that is not a registry operation.
+const GENERATE_PREIMAGE: [&str; 2] = ["payments", "generate-preimage"];
+
 const PAYMENT_ALIASES: [(&str, PaymentDirection); 2] = [
     ("send", PaymentDirection::Send),
     ("receive", PaymentDirection::Receive),
@@ -198,12 +202,12 @@ pub enum LocalCommand {
     /// Organizations visible to the login
     Organizations {
         #[command(subcommand)]
-        command: ListCommand,
+        command: DiscoveryCommand,
     },
     /// Environments in the selected organization
     Environments {
         #[command(subcommand)]
-        command: ListCommand,
+        command: DiscoveryCommand,
     },
     /// Named organization, environment, and credential selections
     Profiles {
@@ -211,11 +215,13 @@ pub enum LocalCommand {
         command: ProfileCommand,
     },
     /// Show the effective profile, scope, credential, and config path without secrets
-    Context,
+    Context(ContextFlags),
     /// Show the BTC/USD price and the sats one dollar buys
     Price(PriceFlags),
     /// Convert an amount between BTC and USD at the current or a past price
     Convert(ConvertFlags),
+    /// Print a link that files a GitHub issue with this build and platform filled in
+    Feedback(FeedbackFlags),
     /// Print shell completions
     Completions {
         #[arg(value_enum)]
@@ -224,10 +230,72 @@ pub enum LocalCommand {
 }
 
 #[derive(Debug, Args)]
+pub struct ContextFlags {
+    /// Print the organization, environment, and wallet as VOLTAGE_* dotenv lines instead
+    #[arg(long, value_enum, value_name = "FORMAT")]
+    pub format: Option<ContextFormat>,
+}
+
+impl ContextFlags {
+    /// `--format` writes its own lines to stdout, so it takes no result format or file. Checked
+    /// on the typed flags because clap does not compare a global flag given before the
+    /// subcommand with the subcommand's own flags.
+    fn check(&self, global: &GlobalFlags) -> Result<()> {
+        let result_flag = if global.json {
+            Some("--json")
+        } else if global.output.is_some() {
+            Some("--output")
+        } else if global.output_file.is_some() {
+            Some("--output-file")
+        } else {
+            None
+        };
+        match (self.format, result_flag) {
+            (Some(_), Some(flag)) => Err(Error::usage(format!(
+                "--format cannot be combined with {flag}"
+            ))
+            .with_hint("Redirect stdout to save the lines, as in `voltage context --format env > scope.env`.")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Another tool's format for `voltage context`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum ContextFormat {
+    /// `NAME=VALUE` lines, the names the `voltage-api` skill's helper reads
+    Env,
+}
+
+#[derive(Debug, Args)]
 pub struct PriceFlags {
     /// Price at this UTC time, such as 2026-09-18T17:30:00Z, instead of now
     #[arg(long, value_name = "RFC3339")]
     pub at: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct FeedbackFlags {
+    /// Issue title: what went wrong, in one line
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Print the link without opening it
+    #[arg(long)]
+    pub no_browser: bool,
+    /// The command that misbehaved, after `--`; the report keeps only its command words and
+    /// flag names, never their values
+    #[arg(last = true, value_name = "COMMAND")]
+    pub command: Vec<OsString>,
+}
+
+impl FeedbackFlags {
+    /// The misbehaving command as the report shows it, when one was given.
+    pub fn command_outline(&self) -> Option<String> {
+        let args: Vec<OsString> = std::iter::once(OsString::from("voltage"))
+            .chain(self.command.iter().cloned())
+            .collect();
+        (!self.command.is_empty()).then(|| outline(&args))
+    }
 }
 
 #[derive(Debug, Args)]
@@ -290,14 +358,30 @@ pub struct ImportKeyFlags {
     pub credential_store: CredentialStore,
 }
 
-#[derive(Debug, Subcommand)]
-pub enum ListCommand {
+/// What `organizations` and `environments` show. `get` takes no ID: it shows the one the
+/// scope selects, so `--org` or `--env` names it, as for every other command.
+#[derive(Clone, Copy, Debug, Subcommand, Eq, PartialEq)]
+pub enum DiscoveryCommand {
+    /// List every one the login can see
+    #[command(arg = all_at_once_arg())]
     List,
+    /// Show the selected one; on a terminal, pick it when none is selected
+    Get,
+}
+
+impl DiscoveryCommand {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Get => "get",
+        }
+    }
 }
 
 #[derive(Debug, Subcommand, Eq, PartialEq)]
 pub enum ProfileCommand {
     /// Show every saved profile
+    #[command(arg = all_at_once_arg())]
     List,
     /// Show one profile
     Get { name: String },
@@ -421,7 +505,7 @@ struct OriginFlags {
 
 #[derive(Debug, Args)]
 struct WaitFlags {
-    /// Wait for invoice readiness or payment completion
+    /// Wait for readiness, acceptance (uncredited), or completion. Terminal states stop any wait
     #[arg(long, value_enum, help_heading = "Waiting and presentation")]
     wait: Option<WaitTarget>,
 }
@@ -535,6 +619,12 @@ pub struct PaymentFlags {
     /// Receive kind; onchain and bip21 need the on_chain and bip21 features enabled by Voltage
     #[arg(long, value_enum)]
     pub kind: Option<ReceiveKind>,
+    /// SHA-256 payment hash (64 hex digits) for bolt11hold. Never pass the preimage
+    #[arg(long, conflicts_with = "preimage_file")]
+    pub payment_hash: Option<String>,
+    /// Private file from `payments generate-preimage`; bolt11hold sends only its SHA-256 hash
+    #[arg(long, value_name = "PATH")]
+    pub preimage_file: Option<PathBuf>,
     /// Exact decimal amount, in --unit
     #[arg(long)]
     pub amount: Option<String>,
@@ -553,7 +643,7 @@ pub struct PaymentFlags {
     /// Payment description
     #[arg(long)]
     pub description: Option<String>,
-    /// Receive expiration in seconds
+    /// Receive expiration in seconds. For bolt11hold, 1–7200, default 600 from issuance
     #[arg(long)]
     pub expiration: Option<u64>,
     /// KEY=VALUE, repeatable
@@ -615,12 +705,29 @@ pub struct UpdateWebhookFlags {
     pub event: Vec<String>,
 }
 
+/// `payments generate-preimage`: the new file is the global `--output-file`.
+#[derive(Debug, Args)]
+pub struct GeneratePreimageFlags {
+    /// Write the file. Without it or VOLTAGE_EXECUTE=1, the command only describes what it would do
+    #[arg(long, help_heading = "Safety")]
+    pub execute: bool,
+}
+
+/// `payments settle`: the request body is built and encrypted when the change is sent.
+#[derive(Debug, Args)]
+#[command(next_help_heading = "Settlement")]
+pub struct SettleFlags {
+    /// Private preimage file from `payments generate-preimage`. Its hash must match the payment's
+    #[arg(long, value_name = "PATH", required = true)]
+    pub preimage_file: PathBuf,
+}
+
 /// Body-building flags for the operations that offer them.
 #[derive(Debug)]
 pub enum FriendlyFlags {
     CreateWallet(WalletFlags),
     UpdateWallet(UpdateWalletFlags),
-    Payment(PaymentFlags),
+    Payment(Box<PaymentFlags>),
     Quote(QuoteFlags),
     CreateWebhook(WebhookFlags),
     UpdateWebhook(UpdateWebhookFlags),
@@ -647,6 +754,8 @@ pub enum BodySource {
     /// A complete JSON object, preserved byte for byte.
     Raw(InputSource),
     Friendly(FriendlyFlags),
+    /// `payments settle`: verified, encrypted, and retained when the change is sent.
+    Settle(SettleFlags),
 }
 
 /// One documented query filter and the values its generated flag received.
@@ -663,6 +772,7 @@ pub struct ApiInvocation {
     /// `payments send` or `payments receive`, which build friendly bodies for `create_payment`.
     pub alias: Option<PaymentDirection>,
     pub resource_id: Option<Uuid>,
+    pub hold_scope: Option<String>,
     pub filters: Vec<Filter>,
     pub query: Vec<QueryOverride>,
     pub all: bool,
@@ -705,6 +815,8 @@ impl ApiInvocation {
 pub enum Command {
     Local(LocalCommand),
     Api(Box<ApiInvocation>),
+    /// `payments generate-preimage`: offline, so it needs no account, scope, or network.
+    GeneratePreimage(GeneratePreimageFlags),
 }
 
 /// A fully parsed command line.
@@ -745,6 +857,7 @@ impl Invocation {
         let global = parse::<GlobalFlags>(leaf)?;
         let command = match LocalCommand::from_arg_matches(root) {
             Ok(local) => Command::Local(local),
+            Err(_) if path == GENERATE_PREIMAGE => Command::GeneratePreimage(parse(leaf)?),
             Err(error) if error.kind() == ErrorKind::InvalidSubcommand => {
                 let (operation, alias) =
                     resolve_operation(&path).ok_or_else(|| Error::usage("Unknown command"))?;
@@ -752,6 +865,9 @@ impl Invocation {
             }
             Err(error) => return Err(Error::usage(error.to_string())),
         };
+        if let Command::Local(LocalCommand::Context(flags)) = &command {
+            flags.check(&global)?;
+        }
         Ok(Self { global, command })
     }
 }
@@ -774,6 +890,34 @@ where
         .skip(1)
         .take_while(|arg| arg.as_ref() != OsStr::new("--"))
         .any(|arg| arg.as_ref() == OsStr::new("--json"))
+}
+
+/// A command line as an issue report shows it: `voltage`, the subcommand words, and each
+/// flag's name, without positional values or flag values, which can hold IDs and secrets.
+/// It reads the command tree, not a parse, so it works on a line that does not parse.
+pub fn outline(args: &[OsString]) -> String {
+    let root = command();
+    let mut current = &root;
+    let mut words = vec!["voltage".to_owned()];
+    for arg in args.iter().skip(1).map(|arg| arg.to_string_lossy()) {
+        if arg == "--" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            words.push(format!("--{}", long.split('=').next().unwrap_or_default()));
+        } else if let Some(short) = arg
+            .strip_prefix('-')
+            .and_then(|rest| rest.chars().next())
+            .filter(char::is_ascii_alphabetic)
+        {
+            // `-ojson` keeps only `-o`; `-5` is a value, not a flag.
+            words.push(format!("-{short}"));
+        } else if let Some(sub) = current.find_subcommand(arg.as_ref()) {
+            words.push(sub.get_name().to_owned());
+            current = sub;
+        }
+    }
+    words.join(" ")
 }
 
 fn parse<T: FromArgMatches>(matches: &ArgMatches) -> Result<T> {
@@ -815,6 +959,8 @@ fn payment_alias_parent(create_payment: &Operation) -> &[String] {
 /// The operation's resource ID: its argument or `--id`. A wallet operation also takes an
 /// explicit `--wallet`, which names the wallet everywhere else; a profile's or
 /// `VOLTAGE_WALLET_ID`'s wallet never selects it, so a delete always names its wallet.
+/// Without either, a wallet operation's ID stays unset here: on a terminal a read picks it,
+/// and otherwise `pick` stops with [`missing_wallet`] before any request.
 fn target_id(
     operation: &Operation,
     target: Option<TargetFlags>,
@@ -829,16 +975,16 @@ fn target_id(
             "WALLET_ID {id} and --wallet {wallet} name different wallets"
         ))
         .with_hint("Pass the wallet once, as WALLET_ID or --wallet.")),
-        (Some(id), _) | (None, Some(id)) => Ok(Some(id)),
-        (None, None) => {
-            let command = operation.command.join(" ");
-            Err(
-                Error::usage(format!("{command} needs a wallet ID")).with_hint(format!(
-                    "Pass it as an argument or with --wallet, as in `voltage {command} WALLET_ID`. `voltage wallets list` shows the IDs."
-                )),
-            )
-        }
+        (id, wallet) => Ok(id.or(wallet)),
     }
+}
+
+/// The error for a wallet operation that names no wallet.
+pub fn missing_wallet(operation: &Operation) -> Error {
+    let command = operation.command.join(" ");
+    Error::usage(format!("{command} needs a wallet ID")).with_hint(format!(
+        "Pass it as an argument or with --wallet, as in `voltage {command} WALLET_ID`. `voltage wallets list` shows the IDs."
+    ))
 }
 
 fn api_invocation(
@@ -865,18 +1011,20 @@ fn api_invocation(
     let wait = parse_if::<WaitFlags>(operation.id.supports_wait(), m)?;
     let watch = parse_if::<WatchFlags>(operation.id == OperationId::GetPayments, m)?;
     let invoice = parse_if::<InvoiceFlags>(operation.id.presents_invoice(), m)?;
-    let data = parse_if::<DataFlags>(operation.body, m)?;
+    let settles = operation.id == OperationId::SettlePayment;
+    let data = parse_if::<DataFlags>(operation.body && !settles, m)?;
     let body = match data {
         Some(DataFlags { data: Some(source) }) => Some(BodySource::Raw(source)),
         Some(DataFlags { data: None }) => {
             friendly_flags(operation.id, m)?.map(BodySource::Friendly)
         }
-        None => None,
+        None => parse_if::<SettleFlags>(settles, m)?.map(BodySource::Settle),
     };
     Ok(ApiInvocation {
         operation,
         alias,
         resource_id: target_id(operation, target, m)?,
+        hold_scope: m.try_get_one::<String>("scope").ok().flatten().cloned(),
         filters,
         query: query.query,
         all: pagination.is_some_and(|flags| flags.all),
@@ -920,7 +1068,7 @@ fn friendly_flags(id: OperationId, m: &ArgMatches) -> Result<Option<FriendlyFlag
     Ok(Some(match id {
         OperationId::CreateWallet => FriendlyFlags::CreateWallet(parse(m)?),
         OperationId::UpdateWallet => FriendlyFlags::UpdateWallet(parse(m)?),
-        OperationId::CreatePayment => FriendlyFlags::Payment(parse(m)?),
+        OperationId::CreatePayment => FriendlyFlags::Payment(Box::new(parse(m)?)),
         OperationId::RequestAQuote => FriendlyFlags::Quote(parse(m)?),
         OperationId::CreateWebhook => FriendlyFlags::CreateWebhook(parse(m)?),
         OperationId::UpdateWebhook => FriendlyFlags::UpdateWebhook(parse(m)?),
@@ -1008,6 +1156,9 @@ fn add_children(mut parent: ClapCommand, prefix: &[String]) -> ClapCommand {
         parent = parent.subcommand(cmd);
     }
     let create_payment = operation(OperationId::CreatePayment);
+    if prefix == [GENERATE_PREIMAGE[0]] {
+        parent = parent.subcommand(generate_preimage_command());
+    }
     if prefix == payment_alias_parent(create_payment) {
         for (name, _) in PAYMENT_ALIASES {
             parent = parent.subcommand(endpoint(
@@ -1020,6 +1171,15 @@ fn add_children(mut parent: ClapCommand, prefix: &[String]) -> ClapCommand {
     parent
 }
 
+fn generate_preimage_command() -> ClapCommand {
+    GeneratePreimageFlags::augment_args(ClapCommand::new(GENERATE_PREIMAGE[1]))
+        .about("Create a private 32-byte preimage file for a hold invoice (offline)")
+        .after_long_help(format!(
+            "Create the file before the invoice. It is the global --output-file PATH, a new file readable only by you, never overwritten; the command prints its SHA-256 hash and never the preimage. Keep one file per invoice and keep it secret until settlement. Needs no account or network.\n\nExamples:\n  # Preview, then create the file\n  voltage payments generate-preimage --output-file hold-1.preimage\n  voltage payments generate-preimage --output-file hold-1.preimage --execute\n\n{}",
+            learn_more(&GENERATE_PREIMAGE)
+        ))
+}
+
 /// The command for one operation: its positional target, documented filters, and options.
 /// `--all` pages through a list that takes `--limit`. A list without paging accepts `--all`
 /// too and ignores it, because its one response already holds every item.
@@ -1027,20 +1187,24 @@ fn list_args(cmd: ClapCommand, operation: &Operation) -> ClapCommand {
     if operation.has_parameter("limit") {
         PaginationFlags::augment_args(cmd)
     } else if operation.lists_everything_at_once() {
-        cmd.arg(
-            Arg::new("all_at_once")
-                .long("all")
-                .action(ArgAction::SetTrue)
-                .help("No effect: this list returns every item in one response")
-                .help_heading("Query"),
-        )
+        cmd.arg(all_at_once_arg())
     } else {
         cmd
     }
 }
 
+/// `--all` on a list without paging, such as `environments list`: accepted and ignored.
+fn all_at_once_arg() -> Arg {
+    Arg::new("all_at_once")
+        .long("all")
+        .action(ArgAction::SetTrue)
+        .help("No effect: this list shows every item at once")
+        .help_heading("Query")
+}
+
 /// The resource ID argument and `--id`, one of which is required. A wallet command can
-/// name its wallet with `--wallet` instead, so `target_id` checks that one was given.
+/// name its wallet with `--wallet` instead, or pick it on a terminal, so `pick` checks that
+/// one was given.
 fn target_args(cmd: ClapCommand, target: ResourceTarget, wallet: bool) -> ClapCommand {
     let cmd = TargetFlags::augment_args(cmd)
         .mut_arg("resource_id", |arg| arg.value_name(target.value_name()));
@@ -1097,6 +1261,15 @@ fn endpoint(mut cmd: ClapCommand, operation: &Operation, about: String) -> ClapC
     {
         cmd = cmd.arg(filter_arg(parameter));
     }
+    if let Some(scope) = operation.parameters.iter().find(|p| p.name == "scope") {
+        cmd = cmd.arg(
+            Arg::new("scope")
+                .long("scope")
+                .required(true)
+                .help("Which resource the ID identifies")
+                .value_parser(PossibleValuesParser::new(scope.values.clone())),
+        );
+    }
     cmd = QueryFlags::augment_args(cmd);
     if operation.method != Method::Get {
         cmd = ExecuteFlags::augment_args(cmd);
@@ -1121,19 +1294,28 @@ fn endpoint(mut cmd: ClapCommand, operation: &Operation, about: String) -> ClapC
         cmd = InvoiceFlags::augment_args(cmd);
     }
     if operation.body {
-        cmd = DataFlags::augment_args(cmd);
-        cmd = match operation.id {
-            OperationId::CreateWallet => WalletFlags::augment_args(cmd),
-            OperationId::UpdateWallet => UpdateWalletFlags::augment_args(cmd),
-            OperationId::CreatePayment => PaymentFlags::augment_args(cmd),
-            OperationId::RequestAQuote => QuoteFlags::augment_args(cmd),
-            OperationId::CreateWebhook => WebhookFlags::augment_args(cmd),
-            OperationId::UpdateWebhook => UpdateWebhookFlags::augment_args(cmd),
-            _ => cmd,
-        };
+        cmd = body_args(cmd, operation.id);
     }
     // Derived option groups apply their own doc comments as `about`, so the text goes last.
     cmd.about(about)
+}
+
+/// The flags that supply a body: `--data`, and the friendly flags the operation offers.
+/// A settlement takes no `--data`, since only the CLI may build and encrypt it.
+fn body_args(cmd: ClapCommand, id: OperationId) -> ClapCommand {
+    if id == OperationId::SettlePayment {
+        return SettleFlags::augment_args(cmd);
+    }
+    let cmd = DataFlags::augment_args(cmd);
+    match id {
+        OperationId::CreateWallet => WalletFlags::augment_args(cmd),
+        OperationId::UpdateWallet => UpdateWalletFlags::augment_args(cmd),
+        OperationId::CreatePayment => PaymentFlags::augment_args(cmd),
+        OperationId::RequestAQuote => QuoteFlags::augment_args(cmd),
+        OperationId::CreateWebhook => WebhookFlags::augment_args(cmd),
+        OperationId::UpdateWebhook => UpdateWebhookFlags::augment_args(cmd),
+        _ => cmd,
+    }
 }
 
 /// Human descriptions for generated groups. Endpoint descriptions still come from the
@@ -1150,6 +1332,9 @@ fn group_about(path: &[String]) -> &'static str {
         ["checkout", "streams"] => "Create credentials for checkout event streams",
         ["credit-lines"] => "Inspect and manage lines of credit",
         ["payments"] => "Create, inspect, and summarize payments",
+        ["payments", "hold-settings"] => {
+            "Inspect or change hold creation on a wallet or credit line"
+        }
         ["quotes"] => "Create and inspect currency conversion quotes",
         ["treasury"] => "Move funds between treasury accounts",
         ["treasury", "movements"] => "Create treasury movements",
@@ -1171,10 +1356,13 @@ fn friendly_requirements(id: OperationId, command_name: &str) -> Option<&'static
             "Pass --wallet and exactly one of --invoice or --address; on-chain sends also need --amount. Without --currency, the wallet's currency is read. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit. --max-fee is in msats unless --fee-unit is set.",
         ),
         (OperationId::CreatePayment, "receive") => Some(
-            "Pass --wallet and --kind. Without --currency, the wallet's currency is read, and --unit must be in it. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit.",
+            "Pass --wallet and --kind. A bolt11hold receive requires --amount and --preimage-file (or --payment-hash). Wallet, credit line and organization restrictions apply. Quotes may shorten the invoice lifetime. Without --currency, the wallet's currency is read, and --unit must be in it. --amount is in the currency's base unit (msats or cents) unless --unit is set, and a USD wallet read this way needs --unit.",
         ),
         (OperationId::CreateWallet, "create") => Some(
             "Select one environment with --env or --profile, then pass --name, --credit-line, --network, and --limit.",
+        ),
+        (OperationId::SettlePayment, _) => Some(
+            "Pass --preimage-file. A real run reads the payment, requires an accepted hold receive, checks the hash, issued key and signed expiry, encrypts the preimage to the issued key, keeps the exact request in the private configuration directory, and sends it once. Run it again after an uncertain result to resend the identical request. There is no --data: the CLI builds the body.",
         ),
         (OperationId::TestWebhook, _) => Some(
             "Without --data, sends a test event: a new delivery_id and a payload of type test with event created.",
@@ -1197,14 +1385,32 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
             "  # Create a 1,000 sat Lightning invoice and print it when it is ready
   voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --wait ready --execute
   # Show the invoice as a QR code and wait until it is paid
-  voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --qr --wait completed --execute"
+  voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --qr --wait completed --execute
+  # Create the private preimage file first. This runs offline and prints only its hash
+  voltage payments generate-preimage --output-file hold-1.preimage --execute
+  # Create a hold invoice from that file; only its hash is sent
+  voltage payments receive --profile staging --wallet WALLET_ID --currency btc --kind bolt11hold --preimage-file hold-1.preimage --amount 1000 --unit sats --wait ready --execute"
         }
+        (OperationId::SetHoldInvoicePreference, _) => "  # Send a preference file containing {\"enabled\":false} to opt out
+  voltage payments hold-settings set WALLET_ID --scope wallet --profile staging --data @preference.json --execute",
+        (OperationId::SettlePayment, _) => "  # Settle an accepted hold: the CLI verifies it, encrypts the preimage, and sends it
+  voltage payments settle PAYMENT_ID --profile staging --preimage-file hold-1.preimage --execute",
+        (OperationId::CancelPayment, _) => "  # Cancel an open or accepted hold; no request body
+  voltage payments cancel PAYMENT_ID --profile staging --execute",
         (OperationId::CreatePayment, _) => {
             "  # Send a complete payment request body from a file
   voltage payments create --profile prod --data @payment.json --execute"
         }
+        (OperationId::GetWallet, _) => {
+            "  # Show one wallet
+  voltage wallets get WALLET_ID --profile prod
+  # On a terminal, pick the wallet from a list
+  voltage wallets get --profile prod"
+        }
         (OperationId::GetPayment, _) => {
-            "  # Wait up to two minutes for a payment to settle
+            "  # Check the returned status. Only an accepted hold can be settled
+  voltage payments get PAYMENT_ID --profile staging --wait accepted
+  # Wait up to two minutes for a payment to settle
   voltage payments get PAYMENT_ID --profile prod --wait completed --timeout 120"
         }
         (OperationId::CheckPayment, _) => {
@@ -1229,9 +1435,9 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
   voltage wallets delete WALLET_ID --profile prod --execute"
         }
         (OperationId::UpdateWalletPolicies, _) => {
-            "  # Save only the current policies, not the output envelope, edit them, and send them back
-  voltage wallets policies get WALLET_ID --profile prod --json | jq .data > policies.json
-  voltage wallets policies update WALLET_ID --profile prod --data @policies.json --execute"
+            "  # Set a hold limit in policies.json with {\"max_active_hold_invoices\":50000}
+  # Use a positive 32-bit unsigned integer or null to restore the default of 1,000.
+  voltage wallets policies update WALLET_ID --profile staging --data @policies.json --execute"
         }
         (OperationId::UpdateSandboxLineOfCredit, _) => {
             "  # Change a sandbox line of credit
@@ -1316,6 +1522,7 @@ fn guide(path: &[&str]) -> &'static str {
             ..,
         ] => "guides/payments.md",
         ["completions", ..] => "guides/install.md",
+        ["feedback", ..] => "guides/troubleshooting.md",
         _ => "README.md",
     }
 }
@@ -1343,9 +1550,27 @@ fn local_examples(path: &[&str]) -> Option<&'static str> {
             "  # Save an organization, environment, and credential as `prod`
   voltage profiles create prod --org ORG_ID --env ENV_ID --account work"
         }
+        ["organizations", "get"] => {
+            "  # Show one organization, or pick it from a list on a terminal
+  voltage organizations get --org ORG_ID
+  voltage organizations get"
+        }
+        ["environments", "get"] => {
+            "  # Show the environment a profile selects, or pick one from a list on a terminal
+  voltage environments get --profile prod
+  voltage environments get --org ORG_ID"
+        }
         ["context"] => {
             "  # Show what a command with this profile would use, and where each value came from
-  voltage context --profile prod"
+  voltage context --profile prod
+  # Hand the profile's organization, environment, and wallet to another tool as dotenv lines
+  voltage context --profile prod --format env > scope.env"
+        }
+        ["feedback"] => {
+            "  # File an issue about a command; the link keeps its flag names, not their values
+  voltage feedback --title Balance-looks-wrong -- wallets get WALLET_ID --json
+  # Print the prefilled issue as JSON, for an agent that files it with `gh issue create`
+  voltage feedback --json"
         }
         ["convert"] => {
             "  # What $10 buys in bitcoin now, and 21,000 sats in dollars on a past date
@@ -1427,6 +1652,22 @@ mod tests {
     const ENV: &str = "22222222-2222-4222-8222-222222222222";
     const WALLET: &str = "33333333-3333-4333-8333-333333333333";
 
+    /// RUSTSEC-2026-0592 (`url` before 2.5.9) overflowed the stack on nested `blob:` URLs, and
+    /// RUSTSEC-2026-0650 (`serde_json` before 1.0.157) did on nested raw-value keys. Either
+    /// would abort the whole test process, so passing shows the locked versions are patched.
+    #[test]
+    fn hostile_nested_input_is_rejected_without_exhausting_the_stack() {
+        let nested = format!("{}https://example.com/", "blob:".repeat(10_000));
+        assert!(parse_origin(&nested).is_err());
+        let mut json = "1".to_owned();
+        for _ in 0..400 {
+            let text = format!("{}{json}{}", "[".repeat(120), "]".repeat(120));
+            let text = text.replace('\\', "\\u005c").replace('"', "\\u0022");
+            json = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let _ = serde_json::from_str::<serde_json::Value>(&json);
+    }
+
     mod examples {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1440,8 +1681,47 @@ mod tests {
         full.extend_from_slice(args);
         match Invocation::try_parse_from(full).unwrap().command {
             Command::Api(api) => *api,
-            Command::Local(local) => panic!("expected an API command, got {local:?}"),
+            other => panic!("expected an API command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn context_format_refuses_a_result_format_or_file_before_or_after_the_command() {
+        for (args, flag) in [
+            (
+                &["voltage", "--json", "context", "--format", "env"][..],
+                "--json",
+            ),
+            (
+                &["voltage", "context", "--format", "env", "--json"],
+                "--json",
+            ),
+            (
+                &["voltage", "-o", "table", "context", "--format", "env"],
+                "--output",
+            ),
+            (
+                &[
+                    "voltage",
+                    "context",
+                    "--format",
+                    "env",
+                    "--output-file",
+                    "scope.env",
+                ],
+                "--output-file",
+            ),
+        ] {
+            let error = Invocation::try_parse_from(args).err().unwrap();
+            assert_eq!(error.kind, Kind::Usage, "{args:?}");
+            assert_eq!(
+                error.message,
+                format!("--format cannot be combined with {flag}"),
+                "{args:?}"
+            );
+        }
+        assert!(Invocation::try_parse_from(["voltage", "context", "--json"]).is_ok());
+        assert!(Invocation::try_parse_from(["voltage", "context", "--format", "shell"]).is_err());
     }
 
     #[test]
@@ -1542,8 +1822,7 @@ mod tests {
 
     #[test]
     fn all_is_accepted_by_every_list_and_pages_only_a_paginated_one() {
-        // `wallets list` returns every wallet at once, so `--all` changes nothing.
-        assert!(!api(&["wallets", "list", "--all"]).all);
+        assert!(api(&["wallets", "list", "--all"]).all);
         assert!(!api(&["webhooks", "list", "--all"]).all);
         assert!(api(&["payments", "list", "--all"]).all);
         // A command that is not a list still rejects it.
@@ -1554,6 +1833,67 @@ mod tests {
             "{}",
             get.message
         );
+    }
+
+    #[test]
+    fn all_is_accepted_by_every_list_command() {
+        fn lists(cmd: &ClapCommand, path: &mut Vec<String>, found: &mut Vec<(String, bool)>) {
+            path.push(cmd.get_name().into());
+            if cmd.get_name() == "list" {
+                let all = cmd.get_arguments().any(|arg| arg.get_long() == Some("all"));
+                found.push((path.join(" "), all));
+            }
+            for sub in cmd.get_subcommands() {
+                lists(sub, path, found);
+            }
+            path.pop();
+        }
+        let mut found = Vec::new();
+        lists(&command(), &mut Vec::new(), &mut found);
+        assert!(
+            found
+                .iter()
+                .any(|(path, _)| path == "voltage environments list"),
+            "{found:?}"
+        );
+        let missing: Vec<_> = found.iter().filter(|(_, all)| !all).collect();
+        assert!(missing.is_empty(), "lists without --all: {missing:?}");
+    }
+
+    #[test]
+    fn all_is_ignored_by_local_lists_and_rejected_by_other_local_commands() {
+        let parse = |args: &[&str]| {
+            Invocation::try_parse_from(["voltage"].iter().chain(args)).map(|i| i.command)
+        };
+        assert!(matches!(
+            parse(&["environments", "list", "--all"]),
+            Ok(Command::Local(LocalCommand::Environments {
+                command: DiscoveryCommand::List
+            }))
+        ));
+        assert!(matches!(
+            parse(&["organizations", "list", "--all"]),
+            Ok(Command::Local(LocalCommand::Organizations {
+                command: DiscoveryCommand::List
+            }))
+        ));
+        assert!(matches!(
+            parse(&["profiles", "list", "--all"]),
+            Ok(Command::Local(LocalCommand::Profiles {
+                command: ProfileCommand::List
+            }))
+        ));
+        for args in [
+            &["profiles", "get", "stage", "--all"][..],
+            &["context", "--all"],
+        ] {
+            let error = parse(args).unwrap_err();
+            assert!(
+                error.message.contains("unexpected argument '--all'"),
+                "{args:?}: {}",
+                error.message
+            );
+        }
     }
 
     #[test]
@@ -1586,7 +1926,9 @@ mod tests {
             Some("Pass the wallet once, as WALLET_ID or --wallet.")
         );
 
-        let missing = Invocation::try_parse_from(["voltage", "wallets", "get"]).unwrap_err();
+        // Without either, the ID is left for `pick`, which asks on a terminal or stops.
+        assert_eq!(api(&["wallets", "get"]).resource_id, None);
+        let missing = missing_wallet(operation(OperationId::GetWallet));
         assert_eq!(missing.kind, Kind::Usage);
         assert_eq!(missing.message, "wallets get needs a wallet ID");
         assert!(
@@ -1839,6 +2181,62 @@ mod tests {
     }
 
     #[test]
+    fn an_outline_keeps_command_words_and_flag_names_but_no_values() {
+        let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            outline(&args(&[
+                "voltage",
+                "--profile",
+                "prod",
+                "wallets",
+                "get",
+                "6f1c2a9e-1b2d-4c3e-8f40-0a1b2c3d4e5f",
+                "--data=@secret.json",
+                "-ojson",
+                "-q",
+            ])),
+            "voltage --profile wallets get --data -o -q"
+        );
+        // A negative amount is a value, and nothing after `--` is read.
+        assert_eq!(
+            outline(&args(&["voltage", "convert", "-5", "usd", "--", "--to"])),
+            "voltage convert"
+        );
+        // A line that does not parse still outlines.
+        assert_eq!(
+            outline(&args(&["voltage", "walets", "--bogus"])),
+            "voltage --bogus"
+        );
+        let feedback = |words: &[&str]| {
+            let Command::Local(LocalCommand::Feedback(flags)) =
+                Invocation::try_parse_from(words).unwrap().command
+            else {
+                panic!("expected feedback");
+            };
+            flags
+        };
+        let flags = feedback(&[
+            "voltage",
+            "feedback",
+            "--title",
+            "Broken",
+            "--no-browser",
+            "--",
+            "payments",
+            "send",
+            "lnbc1secret",
+            "--execute",
+        ]);
+        assert_eq!(flags.title.as_deref(), Some("Broken"));
+        assert!(flags.no_browser);
+        assert_eq!(
+            flags.command_outline().as_deref(),
+            Some("voltage payments send --execute")
+        );
+        assert_eq!(feedback(&["voltage", "feedback"]).command_outline(), None);
+    }
+
+    #[test]
     fn local_commands_parse_into_their_variants() {
         let login = Invocation::try_parse_from([
             "voltage",
@@ -1881,7 +2279,15 @@ mod tests {
             Invocation::try_parse_from(["voltage", "context"])
                 .unwrap()
                 .command,
-            Command::Local(LocalCommand::Context)
+            Command::Local(LocalCommand::Context(ContextFlags { format: None }))
+        ));
+        assert!(matches!(
+            Invocation::try_parse_from(["voltage", "context", "--format", "env"])
+                .unwrap()
+                .command,
+            Command::Local(LocalCommand::Context(ContextFlags {
+                format: Some(ContextFormat::Env)
+            }))
         ));
         assert!(matches!(
             Invocation::try_parse_from(["voltage", "price"])

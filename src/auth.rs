@@ -7,11 +7,11 @@
 use crate::{
     Error, Result,
     api::{SessionChange, SubmissionState},
-    cli::{GlobalFlags, ImportKeyFlags, LoginFlags},
+    cli::{DiscoveryCommand, GlobalFlags, ImportKeyFlags, LoginFlags},
     config::{
         AUTH_URL, Account, AccountKind, Credential, CredentialProblem, CredentialStore,
-        InputSource, LOCK_TIMEOUT, Login, Scope, ScopeSources, Settings, Source, name_in_use,
-        read_secret, shell_word, unreadable_name,
+        IgnoredVariable, InputSource, LOCK_TIMEOUT, Login, Precedence, Scope, ScopeSources,
+        Settings, Source, name_in_use, read_secret, shell_word, unreadable_name,
     },
     error::{CredentialRejection, CredentialSources, ErrorDetail, ResponseLimit},
     secret::Secret,
@@ -576,9 +576,19 @@ pub(crate) fn environment_key_sources(
     })
 }
 
-/// `VOLTAGE_API_KEY` is set, but a profile or account selection takes precedence over it.
-pub(crate) fn ignores_ambient_api_key(flags: &GlobalFlags) -> bool {
-    std::env::var_os("VOLTAGE_API_KEY").is_some() && ambient_api_key(flags).is_none()
+/// `VOLTAGE_API_KEY` when it is set but a profile or account selection takes precedence.
+pub(crate) fn ignored_api_key(flags: &GlobalFlags) -> Option<IgnoredVariable> {
+    if std::env::var_os("VOLTAGE_API_KEY").is_none() || ambient_api_key(flags).is_some() {
+        return None;
+    }
+    Some(IgnoredVariable {
+        name: "VOLTAGE_API_KEY",
+        precedence: if flags.profile.is_some() {
+            Precedence::Profile
+        } else {
+            Precedence::Flag("--account")
+        },
+    })
 }
 
 /// The credential a command would use, chosen without reading a saved secret.
@@ -965,13 +975,20 @@ impl Resolver<'_> {
     }
 
     /// List organizations visible to the login, or environments in the selected organization.
-    pub async fn discover(self, scope: &Scope, what: Discovery) -> Result<Value> {
+    /// `command` names the subcommand in the error for an API key.
+    pub async fn discover(
+        self,
+        scope: &Scope,
+        what: Discovery,
+        command: DiscoveryCommand,
+    ) -> Result<Value> {
         // An API key cannot list organizations or environments; say which key was used.
         let requires_login = || {
-            let command = match what {
-                Discovery::Organizations => "organizations list",
-                Discovery::Environments => "environments list",
+            let noun = match what {
+                Discovery::Organizations => "organizations",
+                Discovery::Environments => "environments",
             };
+            let command = format!("{noun} {}", command.as_str());
             if ambient_api_key(self.flags).is_some() {
                 return Error::auth(format!(
                     "{command} needs a browser login, but this command used VOLTAGE_API_KEY from the environment"

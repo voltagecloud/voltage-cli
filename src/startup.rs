@@ -5,26 +5,31 @@ use crate::{
     api::{self, Execution, SubmissionState},
     auth::{self, Discovery, Resolver},
     cli::{
-        self, AuthCommand, Command, ConvertFlags, GlobalFlags, Invocation, LocalCommand,
-        ParseFailure, PriceFlags, ProfileCommand,
+        self, AuthCommand, Command, ContextFlags, ContextFormat, ConvertFlags, DiscoveryCommand,
+        FeedbackFlags, GeneratePreimageFlags, GlobalFlags, Invocation, LocalCommand, ParseFailure,
+        PriceFlags, ProfileCommand,
     },
-    config::{self, Profile, Scope, Settings},
+    config::{self, EXECUTE_VARIABLE, Precedence, Profile, Scope, Settings},
     context,
     error::{CredentialSources, ErrorKind},
+    feedback::{self, Reporter},
     greeting,
     output::{Envelope, NextStep, Output, OutputFormat, report_error, write_stdout},
     pick,
+    preimage::{self, Preimage},
     price::{PRICE_URL, PriceService},
     style::ColorChoice,
     wallet_currency, wallet_shortlist,
 };
 use serde::Serialize;
+use serde_json::Value;
 use std::process::ExitCode;
 
 const BINARY_NAME: &str = "voltage";
 
 pub async fn run() -> ExitCode {
     let json_errors = cli::json_errors_requested(std::env::args_os());
+    feedback::report_panics(Reporter::detect(feedback::interactive(json_errors)));
     let color = ColorChoice::requested(std::env::args_os())
         .with_environment(|name| std::env::var(name).ok());
     if let Some(global) = greeting::wanted(&std::env::args_os().collect::<Vec<_>>()) {
@@ -126,8 +131,17 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
             global.quiet,
         )
     };
+    // Feedback needs neither configuration nor credentials.
+    if let Command::Local(LocalCommand::Feedback(flags)) = &command {
+        return file_feedback(flags, &global, output(true)?);
+    }
+    // A preimage file needs neither configuration, credentials, nor a network.
+    let command = match command {
+        Command::GeneratePreimage(flags) => return generate_preimage(&flags, &global),
+        other => other,
+    };
     // Price commands need neither configuration nor credentials.
-    let command = match PriceQuery::try_from(command) {
+    let mut command = match PriceQuery::try_from(command) {
         Ok(query) => {
             let mut out = output(true)?;
             let envelope = query.run(&global).await?;
@@ -135,7 +149,7 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
         }
         Err(command) => command,
     };
-    let mut session = Session::open(&command, &global, submission).await?;
+    let mut session = Session::open(&mut command, &global, submission).await?;
     match command {
         Command::Api(api) if api.all_orgs => {
             let mut out = output(true)?;
@@ -150,12 +164,82 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
             let mut out = output(!execution.describes())?;
             api::execute(&api, execution, &global, resolver, &session.scope, &mut out).await
         }
+        // Dotenv lines for another tool, not a result envelope.
+        Command::Local(LocalCommand::Context(ContextFlags {
+            format: Some(ContextFormat::Env),
+        })) => write_stdout(
+            context::inspect(&session.settings, &global)?
+                .dotenv()?
+                .as_bytes(),
+        ),
         Command::Local(local) => {
             let mut out = output(true)?;
             let envelope = session.local(local).await?;
             out.write(envelope, &[])
         }
+        Command::GeneratePreimage(_) => Err(Error::usage("This command needs no configuration")),
     }
+}
+
+/// `payments generate-preimage`: preview by default, then create the private file named by
+/// `--output-file` and report only its hash. Nothing is written, drawn, or reserved on a preview.
+fn generate_preimage(flags: &GeneratePreimageFlags, global: &GlobalFlags) -> Result<()> {
+    let path = global.output_file.as_deref().ok_or_else(|| {
+        Error::usage("payments generate-preimage needs --output-file PATH for the new private file")
+            .with_hint(
+                "Pass a path that does not exist yet, as in `--output-file hold-1.preimage`.",
+            )
+    })?;
+    let execute = flags.execute || config::execute_variable()?.unwrap_or(false);
+    let mut out = Output::new(
+        global.output_format(),
+        global.show_secrets,
+        None,
+        global.color(),
+        global.quiet,
+    )?;
+    if !execute {
+        preimage::check_new(path)?;
+        out.write(preimage::described(path)?, &[])?;
+        return Err(Error::new(
+            ErrorKind::NotExecuted,
+            format!(
+                "Described this change without writing the file; pass --execute or set {EXECUTE_VARIABLE}=1 to create it"
+            ),
+        ));
+    }
+    let preimage = Preimage::generate()?;
+    preimage.write_new(path)?;
+    out.write(Envelope::local(preimage.generated(path))?, &[])
+}
+
+/// `voltage feedback`: a person at a terminal reads two links; anything else gets the report.
+fn file_feedback(flags: &FeedbackFlags, global: &GlobalFlags, mut out: Output) -> Result<()> {
+    let terminal = global.terminal();
+    // One test decides who is filing and what is shown, so a person never gets a report
+    // marked as an agent's, and `--no-input` gets the report rather than the links.
+    let person = out.on_terminal() && terminal.can_prompt();
+    let filed = feedback::run(flags, person);
+    if person {
+        return out.preface(&filed.lines(terminal.glyphs().step));
+    }
+    out.write(Envelope::local(filed)?, &[])
+}
+
+/// Commands that save the organization, environment, and account their flags name. A flag
+/// over a set variable is what such a command is for, so only the configuration directory,
+/// which decides where it saves, still warns.
+fn saves_selection(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Local(
+            LocalCommand::Auth {
+                command: AuthCommand::ImportKey(_),
+            } | LocalCommand::Profiles {
+                command: ProfileCommand::Create { .. },
+            }
+        )
+    )
 }
 
 /// One command once its configuration is read and its scope is complete: what the flags
@@ -171,14 +255,27 @@ struct Session<'a> {
 
 impl<'a> Session<'a> {
     /// Read the configuration and select the scope, then ask for any scope the command needs
-    /// and lacks. The scope does not change after this.
+    /// and lacks, and for the wallet a wallet read acts on. The scope does not change after
+    /// this.
     async fn open(
-        command: &Command,
+        command: &mut Command,
         global: &'a GlobalFlags,
         submission: &'a SubmissionState,
     ) -> Result<Self> {
-        let settings = Settings::open(config::directory(global.config_dir.clone())?)?;
+        let (dir, dir_source) = config::sourced_directory(global.config_dir.clone())?;
+        let settings = Settings::open(dir)?;
         let (mut scope, sources) = settings.sourced_scope(global.scope_selection())?;
+        let mut ignored = context::ignored_variables(global, &sources, dir_source);
+        if saves_selection(command) {
+            ignored.retain(|variable| {
+                matches!(
+                    variable.precedence,
+                    Precedence::Profile | Precedence::Flag("--config-dir")
+                )
+            });
+        }
+        // Before any prompt or request, so the warning precedes what the command does.
+        context::warn_ignored(global, &ignored);
         let credential_sources = auth::environment_key_sources(global, &sources);
         let resolver = Resolver {
             settings: &settings,
@@ -235,24 +332,62 @@ impl<'a> Session<'a> {
             } => {
                 Envelope::local(auth::import_key(&mut self.settings, scope, &flags, global).await?)
             }
-            LocalCommand::Organizations { .. } => Envelope::local(
-                self.resolver()
-                    .discover(scope, Discovery::Organizations)
-                    .await?,
-            ),
-            LocalCommand::Environments { .. } => Envelope::local(
-                self.resolver()
-                    .discover(scope, Discovery::Environments)
-                    .await?,
-            ),
-            LocalCommand::Context => Envelope::settings(context::inspect(&self.settings, global)?)
-                .map(|context| context.titled("voltage context")),
+            LocalCommand::Organizations { command } => {
+                discover(self.resolver(), scope, Discovery::Organizations, command).await
+            }
+            LocalCommand::Environments { command } => {
+                discover(self.resolver(), scope, Discovery::Environments, command).await
+            }
+            LocalCommand::Context(_) => {
+                Envelope::settings(context::inspect(&self.settings, global)?)
+                    .map(|context| context.titled("voltage context"))
+            }
             LocalCommand::Profiles { command } => {
                 profiles(command, &mut self.settings, scope, global).await
             }
             LocalCommand::Completions { .. }
+            | LocalCommand::Feedback(_)
             | LocalCommand::Price(_)
             | LocalCommand::Convert(_) => Err(Error::usage("This command needs no configuration")),
+        }
+    }
+}
+
+/// `organizations` or `environments`: the whole listing, or the one the scope selects. The
+/// auth service lists them but has no route for one, so `get` finds it in the listing.
+async fn discover(
+    resolver: Resolver<'_>,
+    scope: &Scope,
+    what: Discovery,
+    command: DiscoveryCommand,
+) -> Result<Envelope> {
+    let selected = match (command, what) {
+        (DiscoveryCommand::List, _) => None,
+        (DiscoveryCommand::Get, Discovery::Organizations) => Some(scope.require_org()?),
+        (DiscoveryCommand::Get, Discovery::Environments) => Some(scope.single_env()?),
+    };
+    let listed = resolver.discover(scope, what, command).await?;
+    let Some(id) = selected else {
+        return Envelope::local(listed);
+    };
+    // Compare parsed IDs, so a listing that spells a UUID in capitals still matches.
+    let found = pick::items(&listed).iter().find(|item| {
+        item.get("id")
+            .and_then(Value::as_str)
+            .and_then(|listed| listed.parse::<uuid::Uuid>().ok())
+            == Some(id)
+    });
+    match found {
+        Some(item) => Envelope::local(item),
+        None => {
+            let (noun, list) = match what {
+                Discovery::Organizations => ("Organization", "voltage organizations list"),
+                Discovery::Environments => ("Environment", "voltage environments list"),
+            };
+            Err(
+                Error::usage(format!("{noun} {id} is not visible to this login"))
+                    .with_hint(format!("`{list}` shows the ones it can see.")),
+            )
         }
     }
 }
@@ -410,7 +545,7 @@ mod tests {
         // Any other command comes back unchanged, so `execute` can go on with it.
         assert!(matches!(
             PriceQuery::try_from(command(&["voltage", "context"])),
-            Err(Command::Local(LocalCommand::Context))
+            Err(Command::Local(LocalCommand::Context(_)))
         ));
         assert!(matches!(
             PriceQuery::try_from(command(&["voltage", "wallets", "list"])),

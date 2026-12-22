@@ -23,7 +23,8 @@ use serde_json::{Map, Value};
 
 /// Body fields whose values are identifiers, enums, or amounts. Everything else, including
 /// invoices, addresses, descriptions, names, URLs, and metadata, is omitted by default.
-const SHOWN_FIELDS: [&str; 16] = [
+const SHOWN_FIELDS: [&str; 18] = [
+    "operation_id",
     "id",
     "wallet_id",
     "environment_id",
@@ -34,6 +35,7 @@ const SHOWN_FIELDS: [&str; 16] = [
     "max_fee",
     "type",
     "payment_kind",
+    "payment_hash",
     "network",
     "limit",
     "to",
@@ -110,6 +112,9 @@ pub fn describe(
     if matches!(invocation.body, Some(BodySource::Raw(_))) {
         notes.push("The --data payload was read and validated; a real run reads it again.");
     }
+    if matches!(invocation.body, Some(BodySource::Settle(_))) {
+        notes.push("The preimage file was checked locally and its content is never shown. The id is a placeholder and the payload is not built: a real run checks for an accepted hold with a payment GET, then encrypts the preimage.");
+    }
     if operation.id.returns_one_time_secret() {
         notes.push("This operation returns a one-time secret; a real run requires --output-file PATH or --show-secrets.");
     }
@@ -171,6 +176,9 @@ fn action(invocation: &ApiInvocation) -> String {
 /// the payment's own.
 fn facts(invocation: &ApiInvocation, described: &Envelope) -> Value {
     let mut facts = Map::new();
+    if let Some(scope) = &invocation.hold_scope {
+        facts.insert("scope".into(), Value::String(scope.clone()));
+    }
     // The request path's target, which a raw `--data` body's own `id` does not change.
     if let (Some(target), Some(id)) = (invocation.operation.target, invocation.resource_id) {
         facts.insert(
@@ -217,7 +225,7 @@ fn shown(value: &Value) -> Option<Value> {
 fn generated_id(invocation: &ApiInvocation) -> bool {
     match &invocation.body {
         Some(BodySource::Friendly(flags)) => flags.generates_id(),
-        Some(BodySource::Raw(_)) | None => false,
+        Some(BodySource::Raw(_) | BodySource::Settle(_)) | None => false,
     }
 }
 
@@ -277,7 +285,7 @@ mod tests {
         full.extend_from_slice(args);
         match Invocation::try_parse_from(full).unwrap().command {
             Command::Api(api) => *api,
-            Command::Local(local) => panic!("expected an API command, got {local:?}"),
+            other => panic!("expected an API command, got {other:?}"),
         }
     }
 
