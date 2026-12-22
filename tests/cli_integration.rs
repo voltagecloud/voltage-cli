@@ -4074,6 +4074,93 @@ async fn waiting_for_a_payment_tolerates_an_initial_missing_projection() {
     server.verify().await;
 }
 
+/// Run `payments get --wait TARGET` against reads that stay pending until the last one, and
+/// return how long it took. The first read is the initial one; each later one follows a pause.
+async fn timed_payment_wait(
+    target: &str,
+    pending: &str,
+    done: &str,
+    hints: &[(&str, &str)],
+) -> Duration {
+    let (server, dir) = fixture().await;
+    let mut reads: Vec<ResponseTemplate> = hints
+        .iter()
+        .map(|(name, value)| {
+            ok(json!({"id":RESOURCE,"status":pending})).insert_header(*name, *value)
+        })
+        .collect();
+    reads.push(ok(json!({"id":RESOURCE,"status":done})));
+    Mock::given(method("GET"))
+        .respond_with(in_order(reads.clone()))
+        .expect(u64::try_from(reads.len()).unwrap())
+        .mount(&server)
+        .await;
+    let started = std::time::Instant::now();
+    let result = cli(dir.path(), &server)
+        .args([
+            "payments",
+            "get",
+            RESOURCE,
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--wait",
+            target,
+            "--timeout",
+            "20",
+        ])
+        .timeout(Duration::from_secs(30))
+        .assert()
+        .success();
+    assert_eq!(json_stdout(&result)["outcome"], done);
+    let elapsed = started.elapsed();
+    server.verify().await;
+    elapsed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payment_wait_never_polls_sooner_than_its_own_pause_for_a_zero_or_short_hint() {
+    // Two pending reads, each with a hint that asks for no wait or almost none, in either
+    // header, on the initial read and a later one. The poll still pauses at least half of its
+    // first step (125 ms) and then at least half of the doubled one (250 ms).
+    let hints = [("Retry-After", "0"), ("x-retry-after-ms", "1")];
+    for (target, pending, done) in [
+        ("accepted", "receiving", "accepted"),
+        ("completed", "accepted", "completed"),
+    ] {
+        let elapsed = timed_payment_wait(target, pending, done, &hints).await;
+        assert!(
+            elapsed >= Duration::from_millis(375),
+            "{target}: {elapsed:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payment_wait_honors_a_longer_hint_on_the_initial_and_a_later_read() {
+    for (target, pending, done) in [
+        ("accepted", "receiving", "accepted"),
+        ("completed", "accepted", "completed"),
+    ] {
+        let initial =
+            timed_payment_wait(target, pending, done, &[("x-retry-after-ms", "1500")]).await;
+        assert!(
+            initial >= Duration::from_millis(1400),
+            "{target}: {initial:?}"
+        );
+        let later = timed_payment_wait(
+            target,
+            pending,
+            done,
+            &[("Retry-After", "0"), ("x-retry-after-ms", "1500")],
+        )
+        .await;
+        // A short pause after the first read, then the hint.
+        assert!(later >= Duration::from_millis(1500), "{target}: {later:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_payment_reads_fail_normally_and_explicit_waits_time_out() {
     let (server, dir) = fixture().await;

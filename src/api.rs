@@ -1600,7 +1600,8 @@ async fn reconcile_payment(api: &Api, request: &Request, scope: &Scope) -> Optio
 }
 
 impl Call<'_> {
-    /// Poll the payment until the wait target, pacing by the server's retry hints.
+    /// Poll the payment until the wait target. The server's retry hints can lengthen a pause
+    /// but never shorten the client's own.
     async fn wait_for_payment(&mut self, mut response: Response, until: WaitTarget) -> Result<()> {
         let (api, invocation, scope, deadline) =
             (&self.api, self.invocation, self.scope, self.deadline);
@@ -1623,7 +1624,9 @@ impl Call<'_> {
             },
             POLL_CEILING,
         );
-        let mut pause = backoff.pause();
+        // The first read's hint counts too, and like every later one it never shortens the
+        // client's own pause.
+        let mut pause = watch::pause(response.retry_after, backoff.pause());
         let mut invoice_presented = false;
         loop {
             let view = PaymentView::from_body(&response.body);
@@ -1702,7 +1705,7 @@ impl Call<'_> {
                 .await;
             match tokio::time::timeout_at(deadline, api.read(&path)).await {
                 Ok(Ok(next)) => {
-                    pause = next.retry_after.unwrap_or_else(|| backoff.pause());
+                    pause = watch::pause(next.retry_after, backoff.pause());
                     response = next;
                 }
                 Ok(Err(error)) if error.http_status() == Some(404) => pause = backoff.pause(),
