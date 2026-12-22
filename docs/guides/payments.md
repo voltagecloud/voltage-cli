@@ -64,7 +64,9 @@ Hold invoices need a secret that only you know. Create it first with
 `payments generate-preimage`. The command works offline, needs no account, and
 draws 32 bytes from the operating system's random source. `--output-file` names
 the new file. The file is readable only by you, is never overwritten, and holds
-the bytes as 64 hex digits. The command prints only the SHA-256 hash, so the
+the bytes as 64 hex digits and a newline. The CLI decodes the 64 digits to the 32
+bytes and takes the SHA-256 of those 32 bytes, never of the hex text or the
+newline. The command prints only the SHA-256 hash, so the
 preimage never reaches your terminal, logs or JSON output. Without `--execute`
 it only previews the path.
 
@@ -151,10 +153,10 @@ scope, wallet, payment hash, key or expiry is refused until you reconcile it. Fo
 corrected attempt, remove the retained file after you have confirmed that the first
 one did not settle.
 
-The settle and cancel request shapes follow the backend's pending contract
-change (the settlement `id` and a bodyless cancel, backend PA-d6830b17). Check
-that the target deployment accepts them before you depend on them, and recheck the
-integration when it ships.
+The settle and cancel request shapes (the settlement `id` and `payload`, and a
+bodyless cancel) follow the backend contract merged in backend
+[#2488](https://github.com/voltagecloud/backend/pull/2488) and
+[#2489](https://github.com/voltagecloud/backend/pull/2489).
 
 ## Choose a wallet for an invoice
 

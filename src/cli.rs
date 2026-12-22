@@ -1386,8 +1386,10 @@ fn endpoint_examples(id: OperationId, command_name: &str) -> Option<&'static str
   voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --wait ready --execute
   # Show the invoice as a QR code and wait until it is paid
   voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11 --amount 1000 --unit sats --qr --wait completed --execute
-  # Create a hold invoice from a private preimage file; only its hash is sent
-  voltage payments receive --profile prod --wallet WALLET_ID --currency btc --kind bolt11hold --preimage-file hold-1.preimage --amount 1000 --unit sats --wait ready --execute"
+  # Create the private preimage file first. This runs offline and prints only its hash
+  voltage payments generate-preimage --output-file hold-1.preimage --execute
+  # Create a hold invoice from that file; only its hash is sent
+  voltage payments receive --profile staging --wallet WALLET_ID --currency btc --kind bolt11hold --preimage-file hold-1.preimage --amount 1000 --unit sats --wait ready --execute"
         }
         (OperationId::SetHoldInvoicePreference, _) => "  # Send a preference file containing {\"enabled\":false} to opt out
   voltage payments hold-settings set WALLET_ID --scope wallet --profile staging --data @preference.json --execute",
