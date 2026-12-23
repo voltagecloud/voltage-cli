@@ -39,10 +39,15 @@ so a pull request is not ready until each one is done and reported.
 
 Before dispatching review, follow `.agents/skills/pr-readiness/SKILL.md`: rebase on current
 `master`, run locked all-target Clippy, and cover every new guard with a test.
-For pagination, waits, promotions and sends, read `.agents/skills/api-pagination-and-sends/SKILL.md`.
+When editing wallet listing, wait or send code in `src/api.rs` or `src/input.rs`, read
+`.agents/skills/api-pagination-and-sends/SKILL.md`.
 
 A reviewer runs the CRAP report on the pull request's head and reports each violation as a
 finding, together with the review from step 1.
+
+## Try it on staging
+
+See `.agents/skills/try-on-staging/SKILL.md` for the pull request description section.
 
 ## Work plans
 
