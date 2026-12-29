@@ -3,6 +3,16 @@
 Rules for coding agents working in this repository. Engineering conventions live in the
 [style guide](docs/quality.md) and the [development guide](docs/development.md).
 
+## Area skills
+
+Read the matching skill before you edit, not only before review:
+
+| When you touch | Read |
+| --- | --- |
+| `src/api.rs`, `src/input.rs`, `src/auth.rs`, `src/payment.rs`: requests, checks, waits, pagination | [api-requests-and-waits](.agents/skills/api-requests-and-waits/SKILL.md) |
+| Tests, `docs/`, `--help` text | [tests-and-docs](.agents/skills/tests-and-docs/SKILL.md) |
+| `Cargo.toml`, `CHANGELOG.md`, or opening or updating a pull request | [prepare-pull-request](.agents/skills/prepare-pull-request/SKILL.md) |
+
 ## Commits and pull requests
 
 - Never add yourself, a model, or a tool as an author or co-author. Do not add
@@ -19,11 +29,13 @@ Rules for coding agents working in this repository. Engineering conventions live
 Authors and reviewers, people or agents, run the same checks. CI does not run all of them,
 so a pull request is not ready until each one is done and reported.
 
-1. Review the diff against its base with the `voltage-pr-review` skill from
+1. Rebase on the current base so the branch merges cleanly. Review the diff against it
+   (`git diff BASE...HEAD`, three dots) with the `voltage-pr-review` skill from
    [voltagecloud/engineering-skills](https://github.com/voltagecloud/engineering-skills).
    For Rust changes, also read the `voltage-backend-engineering` skill and its Rust style
    checklist. Fix each applicable finding before you ask for review.
-2. Test every new error and early-return path, not only the success path.
+2. Test every new error and early-return path, not only the success path. Those tests
+   ship in the same pull request as the code, not in a later or stacked one.
 3. Run the verification gate in the [development guide](docs/development.md).
 4. When the change touches `src/` or `tests/`, run the
    [CRAP report](docs/quality.md#crap-risk-check). It is required even though CI does not
@@ -42,25 +54,8 @@ finding, together with the review from step 1.
 
 ## Try it on staging
 
-The section tells a reviewer exactly what to run and what to look for. Write it for a
-reviewer who is on the branch and has run the setup, and nothing else:
-
-- Start with one line: `Setup: [Try a pull request on staging](docs/development.md#try-a-pull-request-on-staging)`.
-- Give the commands in `sh` blocks, ready to paste. Use `voltage` (the staging alias) and
-  `--account me`, never a profile the reviewer may not have. Use a placeholder only for a
-  value each reviewer has to supply, such as `WALLET_ID`, and say how to find it, such as
-  `voltage wallets list --account me`.
-- After each command or group, say what to expect in one line: the text, symbol, color, or
-  exit code that shows the change works.
-- List every `--help` and docs example that the pull request adds or changes, adapted to the
-  setup. To find them, run
-  `git diff origin/master...HEAD -- README.md docs src | grep '^+.*voltage '`.
-- Cover the variants the change affects, such as piped output (`2>&1 | cat`), `--json`,
-  `--quiet`, `--color never`, or `--no-input`.
-- Mark each command that sends a change. It needs `--execute` and a test-network wallet;
-  say so.
-- For a change with nothing to see, such as a refactor or a test-only change, write
-  `Nothing to try on staging` and the reason.
+Read [prepare-pull-request](.agents/skills/prepare-pull-request/SKILL.md) before you
+write the **Try it on staging** section. It gives the required format.
 
 ## Work plans
 
@@ -82,45 +77,8 @@ remove it as work progresses.
 
 ## Agent friction log
 
-The CLI must be easy for AI agents to use. When it is not, record why in
-`docs/issues/`, which git ignores. Each record is local to your checkout and feeds later
-fixes. Record an issue when any of these happens while you use `voltage`:
-
-- A command exits with an error code that you then work around. A failed guess at a flag,
-  a server rejection that the CLI could have caught first, and a hint that names no next
-  step all count. An exit code that reports a deliberate outcome, such as 6 for a
-  described change, counts only if it misled you.
-- You use a tool other than `voltage` to do the job, such as `jq`, `python`, or a shell
-  loop over its output, or you read the source or README to learn how to use a command.
-- You take many steps to learn why you cannot do something. For example, you look
-  through every organization before you find that no wallet can pay an invoice.
-
-Write one directory per issue, `docs/issues/<YYYY-MM-DD>-<short-slug>/`, with a
-`README.md` that gives:
-
-1. **What happened**: the goal, the commands you ran, and the exact errors and exit
-   codes, with the placeholders that the rule below this list requires.
-2. **Why it was confusing**: what the CLI said, what an agent needs, and the cheapest
-   fix.
-3. **Provenance**: the date, the branch and commit (`git rev-parse --short HEAD`), the
-   `voltage --version` output, the deployment (local, staging, or production), and the
-   session or task that found it.
-4. **Status on other branches**: work is often on unmerged branches. Look at them
-   (`git branch -a --no-merged origin/master`) and name any branch that fixes or reduces
-   the issue.
-5. **Reproduction**: a reproducible setup in a `repro.sh` that runs in the Nix dev shell
-   (`nix develop --command ./docs/issues/<dir>/repro.sh`). Pin the commit it builds and
-   use `scripts/voltage-local` or `scripts/voltage-staging` with placeholders for
-   account-specific IDs. When the issue needs live state, such as an empty wallet, give
-   the steps that create that state.
-
-Keep each record generic, so anyone can read it and run it. Put no personal or account
-data in it: no names, email addresses, organization, wallet, or environment names, real
-IDs, invoices, addresses, balances, counts of a person's resources, hostnames, or local
-paths. Use placeholders such as `ORG`, `WALLET_ID`, and `INVOICE`. Use the placeholder UUID
-(`00000000-0000-4000-8000-000000000000`) for offline runs. Remove secrets, tokens, and API
-keys. Before you save a record, search it for UUIDs, `lnbc`/`lntb` invoices, and names.
-
-Before you add an issue, look for an existing directory and add to it. Now and then, and
-always after a fix merges, run each `repro.sh` against the current `master`. Delete each
-directory whose issue is fixed, and update each directory that has changed.
+The CLI must be easy for AI agents to use. When a `voltage` command fails and you work
+around it, you need another tool or the source to do the job, or it takes many steps to
+learn why something cannot be done, record it in the git-ignored `docs/issues/`. Follow
+[agent-friction-log](.agents/skills/agent-friction-log/SKILL.md), which keeps personal and
+account data out of the record.
