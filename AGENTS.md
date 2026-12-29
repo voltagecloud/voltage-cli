@@ -9,7 +9,7 @@ Read the matching skill before you edit, not only before review:
 
 | When you touch | Read |
 | --- | --- |
-| `src/api.rs`, `src/input.rs`, `src/auth.rs`, `src/payment.rs`: requests, checks, waits, pagination | [api-requests-and-waits](.agents/skills/api-requests-and-waits/SKILL.md) |
+| `src/api.rs`, `src/input.rs`, `src/auth.rs`, `src/payment.rs`, `src/durable.rs`, `src/settlement.rs`, `src/preimage.rs`, `src/config.rs` | [api-requests-and-waits](.agents/skills/api-requests-and-waits/SKILL.md) |
 | Tests, `docs/`, `--help` text | [tests-and-docs](.agents/skills/tests-and-docs/SKILL.md) |
 | `Cargo.toml`, `CHANGELOG.md`, or opening or updating a pull request | [prepare-pull-request](.agents/skills/prepare-pull-request/SKILL.md) |
 

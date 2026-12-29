@@ -1,6 +1,6 @@
 ---
 name: api-requests-and-waits
-description: Use when changing how voltage-cli validates input, submits a change, waits on a payment, presents an invoice, journals a request, or follows pages (src/api.rs, src/input.rs, src/auth.rs, src/payment.rs).
+description: Use when changing how voltage-cli validates input, submits a change, waits on a payment, presents an invoice, locks files, journals a request, or follows pages (src/api.rs, src/input.rs, src/auth.rs, src/payment.rs, src/durable.rs, src/settlement.rs, src/preimage.rs, src/config.rs).
 ---
 
 # Requests, waits, and pagination
@@ -36,8 +36,11 @@ touches.
 
 ## Blocking work
 
-- Run file locks, journal writes, and `fsync` in `spawn_blocking`, so that Ctrl-C can win.
-  Await the result before you send the request.
+- Keep lock waits cancellable as in `Settings::lock`. Poll `try_lock` with async sleeps
+  until `LOCK_TIMEOUT` expires. A blocking lock in `spawn_blocking` can stall shutdown
+  after Ctrl-C.
+- Run journal writes and `fsync` in `spawn_blocking`. Hold the lock through the write and
+  sync, and await success before sending the request.
 
 ## Imports
 
