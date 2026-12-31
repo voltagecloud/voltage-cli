@@ -9976,17 +9976,48 @@ async fn unavailable_continuation_preserves_the_successful_page() {
                 ])
                 .assert()
                 .success();
-            let output = stdout(&result);
-            assert!(!output.contains("--all"));
-            if format == "table" {
-                assert!(output.contains(RESOURCE));
-                assert!(output.contains("Page incomplete. Continuation unavailable."));
-            } else {
-                let shown = json_stdout(&result);
-                assert_eq!(shown["data"], page);
-                assert_eq!(shown["truncated"], true);
-                assert_eq!(shown["continuation"], "unavailable");
-            }
+            assert_unavailable_preview(&result, format, &page);
         }
+    }
+}
+
+#[tokio::test]
+async fn echoed_starting_cursor_keeps_the_preview_and_stops_all_before_a_second_request() {
+    let (server, dir) = fixture().await;
+    let page = json!({"items":[{"id":RESOURCE}], "has_more":true, "next_cursor":"same"});
+    route("GET", payments_path())
+        .and(query_param("cursor", "same"))
+        .respond_with(ok(page.clone()))
+        .mount(&server)
+        .await;
+    let run = || {
+        let mut command = Command::from_std(human_process_at(dir.path(), &server.uri()));
+        command.args([
+            "payments", "list", "--org", ORG, "--env", ENV, "--cursor", "same",
+        ]);
+        command
+    };
+    for format in ["table", "json", "ndjson"] {
+        let result = run().args(["--output", format]).assert().success();
+        assert_unavailable_preview(&result, format, &page);
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    let failed = run().arg("--all").assert().code(4);
+    assert!(stderr(&failed).contains("Pagination did not advance"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+}
+
+fn assert_unavailable_preview(result: &Assert, format: &str, page: &Value) {
+    let output = stdout(result);
+    assert!(!output.contains("--all"));
+    assert!(!stderr(result).contains("--all"));
+    if format == "table" {
+        assert!(output.contains(RESOURCE));
+        assert!(output.contains("Page incomplete. Continuation unavailable."));
+    } else {
+        let shown = json_stdout(result);
+        assert_eq!(shown["data"], *page);
+        assert_eq!(shown["truncated"], true);
+        assert_eq!(shown["continuation"], "unavailable");
     }
 }

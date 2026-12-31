@@ -1952,6 +1952,13 @@ fn next_page(body: &Value, request: &Request) -> Result<Option<(String, String)>
             return Ok(None);
         }
         if let Some(cursor) = page.next_cursor.filter(|cursor| !cursor.trim().is_empty()) {
+            if request
+                .query
+                .iter()
+                .any(|(name, value)| name == "cursor" && value == &cursor)
+            {
+                return Err(Error::transport("Pagination did not advance"));
+            }
             return Ok(Some(("cursor".into(), cursor)));
         }
         if page.has_more == Some(true) {
