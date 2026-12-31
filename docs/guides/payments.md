@@ -13,6 +13,26 @@ voltage payments send --profile prod --wallet WALLET_ID \
 
 Amounts are decimals in the unit you name with `--unit` (`msats`, `sats`, `btc`, `cents`, `usd`) and are converted to the API's integer base units exactly; a value with more precision than the unit allows is rejected. Without `--unit`, an amount is in the currency's base unit: msats for BTC and cents for USD, so `--amount 1000` is 1 sat. `--max-fee` without `--fee-unit` is in msats. `--currency` is the wallet currency for sends and the receive currency for open-amount receives. Without it, the payment reads the wallet and uses its line of credit's currency. That read needs a credential, also when the change is only described, and stderr says which currency was used. A `--unit` in another currency is then rejected, and a USD wallet's amount needs `--unit`: a cent is worth more than a sat, so an amount meant in sats would overpay. A wallet that holds an asset needs the complete body with `--data`. Fee limits cover network and provider fees only. A send notes on stderr that its fee limit excludes processing fees.
 
+## Promote a policy check
+
+Use `payments check` with an unquoted direct send. Omit `flow_preference`.
+Keep the JSON file and use `payments get` with
+its ID until the check is approved or fails. A check moves no funds.
+
+To send after approval, use `payments create` with the same JSON, ID,
+organization, environment and local configuration directory. Preview first.
+With `--execute`, the CLI reads the ID and requires an approved send with
+`check_only: true`. The approval GET and submission POST are separate.
+Approval can change between them, and the server must still accept the send.
+
+The CLI saves the promotion attempt before submitting. If interrupted, inspect
+the ID even if the check still appears approved. The CLI refuses another
+attempt from this journal, including after a restart. It can confirm a lost
+response only when the same ID shows `direction: "send"` and an explicit
+boolean `check_only: false`. This confirms submission, not settlement.
+The [API snapshot](../../api/openapi.json), Payments → List and filter payments,
+specifies that same-ID promotion rewrites this flag and list and detail agree.
+
 ## Hold invoices
 
 Check the target API and CLI version first. The staging contract includes holds.
