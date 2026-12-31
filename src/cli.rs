@@ -1976,7 +1976,19 @@ mod tests {
     }
 
     #[test]
-    fn all_is_accepted_by_local_lists_and_rejected_by_other_local_commands() {
+    fn all_enables_full_output_for_local_lists() {
+        for resource in ["organizations", "environments", "profiles"] {
+            let default = Invocation::try_parse_from(["voltage", resource, "list"]).unwrap();
+            assert!(!default.global.full_output, "{resource} list");
+
+            let all = Invocation::try_parse_from(["voltage", resource, "list", "--all"]).unwrap();
+            assert!(all.global.full_output, "{resource} list --all");
+        }
+    }
+
+    // The local command variant ignores --all. Global output handling consumes it.
+    #[test]
+    fn all_is_ignored_by_local_lists_and_rejected_by_other_local_commands() {
         let parse = |args: &[&str]| {
             Invocation::try_parse_from(["voltage"].iter().chain(args)).map(|i| i.command)
         };
