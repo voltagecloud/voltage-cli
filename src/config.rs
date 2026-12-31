@@ -7,6 +7,7 @@
 
 use crate::{
     Error, Result,
+    error::Recovery,
     secret::Secret,
     terminal::{Terminal, read_detached},
 };
@@ -307,8 +308,11 @@ pub(crate) const WEBHOOK_HINT: &str =
 
 impl Scope {
     pub fn require_org(&self) -> Result<Uuid> {
-        self.org
-            .ok_or_else(|| Error::usage("--org is required").with_hint(ORGANIZATION_HINT))
+        self.org.ok_or_else(|| {
+            Error::usage("--org is required")
+                .with_hint(ORGANIZATION_HINT)
+                .with_recovery(Recovery::ListOrganizations)
+        })
     }
 
     /// Operations bound to one environment refuse an ambiguous list.
@@ -317,7 +321,11 @@ impl Scope {
             [env] => Ok(*env),
             _ => Err(
                 Error::usage("Exactly one --env is required for this operation")
-                    .with_hint(ENVIRONMENT_HINT),
+                    .with_hint(ENVIRONMENT_HINT)
+                    .with_recovery(
+                        self.org
+                            .map_or(Recovery::ListOrganizations, Recovery::ListEnvironments),
+                    ),
             ),
         }
     }
@@ -597,12 +605,21 @@ impl Settings {
     /// The secret saved for `name` in `store`, as it was written. A secret this process has
     /// already read or written is not read again.
     fn read_secret(&self, name: &str, store: CredentialStore) -> Result<Zeroizing<String>> {
+        self.read_secret_with(name, store, || self.fetch_secret(name, store))
+    }
+
+    fn read_secret_with(
+        &self,
+        name: &str,
+        store: CredentialStore,
+        fetch: impl FnOnce() -> Result<Zeroizing<String>>,
+    ) -> Result<Zeroizing<String>> {
         if let Some((held, secret)) = self.secrets().get(name)
             && *held == store
         {
             return Ok(secret.clone());
         }
-        let secret = self.fetch_secret(name, store)?;
+        let secret = fetch()?;
         self.secrets()
             .insert(name.to_owned(), (store, secret.clone()));
         Ok(secret)
@@ -654,10 +671,19 @@ impl Settings {
         self.delete_secret(name, self.account(name)?.store)
     }
 
+    // Login writes the new keychain secret before cleaning up the old file.
+    // Keep that new secret for profile discovery so it needn't ask the OS again.
+    fn evict_cached_secret_for_store(&self, name: &str, store: CredentialStore) {
+        let mut secrets = self.secrets();
+        if secrets.get(name).is_some_and(|(held, _)| *held == store) {
+            secrets.remove(name);
+        }
+    }
+
     /// Remove the secret saved for `name` in `store`, whatever store its account names. A
     /// secret that is already gone is not an error, so `logout --local` can remove its account.
     fn delete_secret(&self, name: &str, store: CredentialStore) -> Result<()> {
-        self.secrets().remove(name);
+        self.evict_cached_secret_for_store(name, store);
         match store {
             CredentialStore::File => {
                 fs::remove_file(self.credential_path(name)).or_else(|error| match error.kind() {
@@ -1167,6 +1193,8 @@ pub async fn read_secret(source: &InputSource) -> Result<Secret> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     fn settings(dir: PathBuf) -> Settings {
@@ -1442,6 +1470,52 @@ mod tests {
         assert_eq!(refresh_token(&settings, "me"), "old");
         let _lock = settings.lock(terminal).await.unwrap();
         assert_eq!(refresh_token(&settings, "me"), "new");
+    }
+
+    #[tokio::test]
+    async fn old_file_cleanup_keeps_the_new_keychain_login_until_the_next_lock() {
+        let dir = private_tempdir();
+        let settings = settings(dir.path().to_path_buf());
+        let file = CredentialStore::File;
+        let keychain = CredentialStore::Keychain;
+        settings
+            .write_credential("me", file, &login("old"))
+            .unwrap();
+        settings
+            .write_credential("other", file, &login("other"))
+            .unwrap();
+        let path = settings.credential_path("me");
+        assert!(path.is_file());
+
+        // Simulate the cache immediately after a successful keychain write.
+        let new = serialized(&login("new")).unwrap();
+        settings
+            .secrets()
+            .insert("me".to_owned(), (keychain, new.clone()));
+        settings.delete_secret("me", file).unwrap();
+        assert!(!path.exists());
+
+        let reads = Cell::new(0);
+        let fetch = || {
+            reads.set(reads.get() + 1);
+            serialized(&login("rotated"))
+        };
+        let discovered = settings.read_secret_with("me", keychain, fetch).unwrap();
+        assert_eq!(discovered, new);
+        let other = settings.read_secret_with("other", file, fetch).unwrap();
+        assert_eq!(other, serialized(&login("other")).unwrap());
+        settings.delete_secret("other", file).unwrap();
+        assert!(settings.read_secret("other", file).is_err());
+        assert_eq!(
+            settings.read_secret_with("me", keychain, fetch).unwrap(),
+            new
+        );
+        assert_eq!(reads.get(), 0);
+
+        let _lock = settings.lock(Terminal::new(true, true)).await.unwrap();
+        let refreshed = settings.read_secret_with("me", keychain, fetch).unwrap();
+        assert_eq!(reads.get(), 1);
+        assert_eq!(refreshed, serialized(&login("rotated")).unwrap());
     }
 
     /// A deleted secret, or one whose write failed, is read from its store again.

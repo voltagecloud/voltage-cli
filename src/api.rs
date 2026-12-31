@@ -12,13 +12,13 @@ use crate::{
     balance,
     cli::{ApiInvocation, BodySource, GlobalFlags, Origin, Requested, SettleFlags},
     config::{
-        API_URL, EXECUTE_VARIABLE, Scope, Settings, Source, new_private, private_dir, read_private,
-        read_secret, shell_word,
+        API_URL, EXECUTE_VARIABLE, InputSource, Scope, Settings, Source, new_private, private_dir,
+        read_private, read_secret, shell_word,
     },
     dry_run, durable,
-    error::{CredentialSources, ErrorDetail, ErrorKind, ResponseLimit},
+    error::{CredentialSources, ErrorDetail, ErrorKind, Recovery, ResponseLimit},
     input::{PaginationMode, Request, check_settlement},
-    output::{Envelope, LiveScreen, NextStep, Outcome, Output},
+    output::{Envelope, LiveScreen, NextStep, Outcome, Output, Page},
     payment::{Currency, PaymentDirection, PaymentView, ReceiveKind, WaitProgress, WaitTarget},
     preimage::Preimage,
     price::{PRICE_URL, PriceService, UsdPerBtc},
@@ -111,6 +111,17 @@ impl Authorization {
 
     /// The next step when the API rejects this credential (401) or what it can reach (403).
     /// Checkout tokens are never the account credential, so they name their own source.
+    fn rejection_recovery(&self, status: u16) -> Recovery {
+        match (self, status) {
+            (Self::Account(..), 401) => Recovery::CheckCredential,
+            (Self::Account(..), 403) => Recovery::CheckScope,
+            (Self::CheckoutSession(_) | Self::CheckoutStream(_), 401 | 403) => {
+                Recovery::CheckTokenSource
+            }
+            _ => Recovery::Automatic,
+        }
+    }
+
     fn rejection_hint(&self, status: u16) -> Option<Cow<'static, str>> {
         let hint = match (self, status) {
             (Self::Account(ApiCredential::ApiKey(_), _), 401) => {
@@ -162,13 +173,24 @@ fn environment_key_hint(organization: Source) -> String {
 /// A checkout credential from `--token-file`, else from `variable`.
 async fn checkout_token(invocation: &ApiInvocation, variable: &str) -> Result<Secret> {
     if let Some(source) = &invocation.token_file {
-        return read_secret(source).await;
+        return read_secret(source).await.map_err(|error| {
+            let hint = match source {
+                InputSource::File(_) => "Check that --token-file names a readable, owner-only file containing a nonempty checkout token.",
+                InputSource::Stdin => "Supply a nonempty checkout token on stdin with --token-file -.",
+            };
+            Error::new(error.kind, "Could not read the checkout token")
+                .with_hint(hint)
+                .with_recovery(Recovery::CheckTokenSource)
+        });
     }
     std::env::var(variable)
         .ok()
         .map(Secret::new)
         .filter(|secret| !secret.expose().trim().is_empty())
-        .ok_or_else(|| Error::auth(format!("Supply --token-file or {variable}")))
+        .ok_or_else(|| Error {
+            recovery: Recovery::CheckTokenSource,
+            ..Error::auth(format!("Supply --token-file or {variable}"))
+        })
 }
 
 struct Response {
@@ -176,6 +198,17 @@ struct Response {
     body: Value,
     /// Server pacing for the next poll, from `x-retry-after-ms` or `retry-after`.
     retry_after: Option<Duration>,
+}
+
+impl Response {
+    fn into_envelope(self, resource_id: Option<Uuid>, settled: Outcome) -> Envelope {
+        let outcome = if self.status == 202 {
+            Outcome::Accepted
+        } else {
+            settled
+        };
+        Envelope::new(Some(self.status), self.body, resource_id, outcome)
+    }
 }
 
 struct Api {
@@ -301,6 +334,7 @@ impl Api {
                 Error {
                     response_status: Some(status),
                     retry_after,
+                    recovery: self.authorization.rejection_recovery(status),
                     hint: self.authorization.rejection_hint(status),
                     // Only the sources are attached: an HTTP detail would make an HTML 404
                     // read as a missing resource.
@@ -329,9 +363,13 @@ impl Api {
             } else {
                 status
             };
-            let hint = self.authorization.rejection_hint(rejected_as);
-            if let Some(hint) = hint.or_else(|| rejection.hint().map(Cow::Borrowed)) {
-                error = error.with_hint(hint);
+            if (400..500).contains(&status) {
+                error.recovery = self.authorization.rejection_recovery(rejected_as);
+                if let Some(hint) = self.authorization.rejection_hint(rejected_as) {
+                    error = error.with_hint(hint);
+                } else if let Some(hint) = rejection.hint() {
+                    error = error.with_hint(hint).with_recovery(Recovery::QuoteHelp);
+                }
             }
             error.retry_after = retry_after;
             return Err(error
@@ -375,10 +413,14 @@ impl Api {
             })?;
         let status = response.status().as_u16();
         if !response.status().is_success() {
-            return Err(Error::new(
-                ErrorKind::for_http_status(status),
-                format!("Event stream returned HTTP {status}"),
-            ));
+            return Err(Error {
+                recovery: self.authorization.rejection_recovery(status),
+                hint: self.authorization.rejection_hint(status),
+                ..Error::new(
+                    ErrorKind::for_http_status(status),
+                    format!("Event stream returned HTTP {status}"),
+                )
+            });
         }
         if !response
             .headers()
@@ -667,6 +709,11 @@ pub async fn execute(
         Run::Read(read) => {
             if matches!(read.then, ReadThen::Watch { .. }) {
                 resolver.submission.watching();
+            }
+            if operation.id == OperationId::GetPayment {
+                resolver
+                    .submission
+                    .remember_lookup(operation.id, invocation.resource_id, scope);
             }
             call.read(read).await
         }
@@ -979,7 +1026,7 @@ impl Call<'_> {
             ReadThen::PaymentWait { until, .. } => self.wait_for_payment(response, until).await,
             ReadThen::SessionProjection => {
                 let response = self.await_session_projection(response).await?;
-                self.write_pages(response, Outcome::Retrieved, false).await
+                self.write_pages(response, false).await
             }
             ReadThen::Watch { interval_seconds } => {
                 self.watch(response, Duration::from_secs(interval_seconds))
@@ -987,11 +1034,10 @@ impl Call<'_> {
             }
             ReadThen::Pages { follow } => {
                 if operation.id == OperationId::GetWallet && self.out.on_terminal() {
-                    self.lead_with_balance(&response.body).await?;
+                    self.lead_with_balance(&response.body).await;
                 }
                 let empty = watch::items(&response.body).is_empty();
-                self.write_pages(response, Outcome::Retrieved, follow)
-                    .await?;
+                self.write_pages(response, follow).await?;
                 // Only an unfiltered list is empty because nothing was made yet.
                 let unfiltered =
                     self.invocation.filters.is_empty() && self.invocation.query.is_empty();
@@ -1078,7 +1124,7 @@ impl Call<'_> {
 
     /// On a terminal, put the wallet's balance and recent activity above its fields. The
     /// price and payments reads are best effort: a failure leaves its line out.
-    async fn lead_with_balance(&self, wallet: &Value) -> Result<()> {
+    async fn lead_with_balance(&mut self, wallet: &Value) {
         let mut headline = balance::Headline::from_wallet(wallet);
         if headline.priceable.is_some() {
             let base = self.global.price_url.as_deref().unwrap_or(PRICE_URL);
@@ -1129,7 +1175,7 @@ impl Call<'_> {
         }
         let glyphs = self.api.terminal.glyphs();
         let depth = Depth::detect(|name| std::env::var(name).ok());
-        self.out.preface(&headline.lines(glyphs, depth))
+        self.out.headline(&headline.lines(glyphs, depth));
     }
 
     /// Reserve hold hashes and persist recovery data before recording submission.
@@ -1167,6 +1213,11 @@ impl Call<'_> {
         }
         self.prepare_recovery(mutation.journal_id).await?;
         submission.record(operation.id, self.request.resource_id, scope);
+        submission.remember_lookup(
+            operation.id,
+            self.invocation.resource_id.or(self.request.resource_id),
+            scope,
+        );
         let sent = self
             .api
             .send(
@@ -1196,7 +1247,10 @@ impl Call<'_> {
                     Outcome::Succeeded
                 };
                 let accepted = response.status == 202;
-                self.write_pages(response, settled, false).await?;
+                self.out.write(
+                    response.into_envelope(self.request.resource_id, settled),
+                    &self.api.secrets(),
+                )?;
                 if accepted
                     && self.out.is_human()
                     && let Some(step) = next_step(self.invocation, scope, self.request.resource_id)
@@ -1256,6 +1310,11 @@ fn uncertain(mut error: Error, request: &Request, scope: &Scope) -> Error {
             scope.org,
             scope.envs.clone(),
         ));
+    } else if error
+        .response_status()
+        .is_some_and(|status| !(400..500).contains(&status))
+    {
+        return error.with_recovery(Recovery::VerifySubmission).and_hint("The change may have been applied. Verify the original resource or contact support before deciding what to do next.");
     }
     error
 }
@@ -1333,6 +1392,7 @@ const PAYMENT_FEE_LIMIT_NOTE: &str = "Network/provider fee limits exclude additi
 
 /// What the recovery journal remembers about a submission: never the body itself.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JournalRecord {
     resource_id: Uuid,
     operation: OperationId,
@@ -1424,10 +1484,29 @@ fn journal(
     let path = dir.join(format!("{id}.json"));
     if path.exists() {
         let previous: JournalRecord = serde_json::from_str(&read_private(&path)?)?;
+        if previous.resource_id != id
+            || hex::decode_to_slice(&previous.request_sha256, &mut [0; 32]).is_err()
+        {
+            return Err(Error::usage("Invalid recovery record for this resource ID"));
+        }
         if !previous.describes_same_request(&record) {
-            return Err(Error::usage(
+            let mut error = Error::usage(
                 "This resource ID was previously used for a different request; reconcile it before proceeding",
-            ));
+            );
+            if previous.operation.submits_payment()
+                && let (Some(org), [env]) = (
+                    previous.organization_id,
+                    previous.environment_ids.as_slice(),
+                )
+            {
+                error = error.with_recovery(Recovery::JournalLookup(Box::new(ResourceLookup {
+                    read: OperationId::GetPayment,
+                    id: previous.resource_id,
+                    org,
+                    env: Some(*env),
+                })));
+            }
+            return Err(error);
         }
         return Ok(());
     }
@@ -1448,6 +1527,8 @@ fn journal(
 #[derive(Default)]
 pub struct SubmissionState {
     write: OnceLock<SubmittedWrite>,
+    /// The original target, independent of any ID returned by the API.
+    lookup: OnceLock<ResourceLookup>,
     /// A change to a saved login whose server side may be done but whose local side is not.
     /// Cleared only once the local side is done, never on drop: Ctrl-C drops the command
     /// before the interruption is reported.
@@ -1478,7 +1559,58 @@ struct SubmittedWrite {
     environment_ids: Vec<Uuid>,
 }
 
+#[derive(Debug)]
+pub(crate) struct ResourceLookup {
+    read: OperationId,
+    id: Uuid,
+    org: Uuid,
+    env: Option<Uuid>,
+}
+
+impl ResourceLookup {
+    /// Use registry names and UUIDs only. Do not copy account names or URLs.
+    pub(crate) fn command(&self) -> String {
+        let path = operation(self.read).command.join(" ");
+        let mut command = format!("voltage {path} {} --org {}", self.id, self.org);
+        if let Some(env) = self.env {
+            command.push_str(&format!(" --env {env}"));
+        }
+        command
+    }
+}
+
 impl SubmissionState {
+    /// Only pair operations with a known read of the same resource. In particular,
+    /// a journal ID need not identify a payment, even when the body contains one.
+    fn remember_lookup(&self, operation: OperationId, id: Option<Uuid>, scope: &Scope) {
+        let (Some(id), Some(org)) = (id, scope.org) else {
+            return;
+        };
+        let read = match operation {
+            op if op.supports_wait() => OperationId::GetPayment,
+            OperationId::SettlePayment | OperationId::CancelPayment => OperationId::GetPayment,
+            OperationId::RequestAQuote => OperationId::GetAQuoteAsUser,
+            OperationId::CreateWebhook
+            | OperationId::UpdateWebhook
+            | OperationId::StartWebhookAsUser
+            | OperationId::StopWebhookAsUser
+            | OperationId::DeleteWebhook => OperationId::GetWebhook,
+            OperationId::DeleteWallet | OperationId::UpdateWallet | OperationId::CreateWallet => {
+                OperationId::GetWallet
+            }
+            _ => return,
+        };
+        let env = match scope.envs.as_slice() {
+            [env] => Some(*env),
+            _ => None,
+        };
+        let _ = self.lookup.set(ResourceLookup { read, id, org, env });
+    }
+
+    pub(crate) fn lookup_command(&self) -> Option<String> {
+        self.lookup.get().map(ResourceLookup::command)
+    }
+
     /// A command sends at most one mutation, so the first record is the only one.
     fn record(&self, operation: OperationId, resource_id: Option<Uuid>, scope: &Scope) {
         let _ = self.write.set(SubmittedWrite {
@@ -1836,34 +1968,36 @@ struct Pages {
 }
 
 impl Call<'_> {
-    /// Write the response, then follow pages when `follow`: collected for JSON, streamed for
-    /// NDJSON. A 202 is reported as accepted; any other status as `settled`.
-    async fn write_pages(
-        &mut self,
-        mut response: Response,
-        settled: Outcome,
-        follow: bool,
-    ) -> Result<()> {
+    /// One read is a preview. Explicit traversal validates before emitting each page.
+    async fn write_pages(&mut self, mut response: Response, follow: bool) -> Result<()> {
+        let operation = self.invocation.operation;
+        let paged = operation.has_parameter("limit") && !response.body.is_array();
+        let follow = follow && paged;
+        let cursor_only = !operation.has_parameter("offset");
         let mut pages = Vec::new();
         let mut cursors = BTreeSet::new();
         loop {
-            let next = if follow {
-                next_page(&response.body, &self.request)?
+            let next = if paged {
+                next_page(&response.body, &self.request, cursor_only)
             } else {
-                None
+                Ok(None)
             };
-            let outcome = if response.status == 202 {
-                Outcome::Accepted
-            } else {
-                settled
-            };
-            let envelope = Envelope::new(
-                Some(response.status),
-                response.body,
-                self.request.resource_id,
-                outcome,
-            );
-            if follow && self.out.collects_pages() {
+            let envelope = response.into_envelope(self.request.resource_id, Outcome::Retrieved);
+            if !follow {
+                let page = match next {
+                    Ok(Some(_)) => Page::More,
+                    Ok(None) => Page::Complete,
+                    Err(_) => Page::Unavailable,
+                };
+                return self.out.read(
+                    envelope,
+                    &self.api.secrets(),
+                    self.global.full_output || self.invocation.all,
+                    page,
+                );
+            }
+            let next = next?;
+            if self.out.collects_pages() {
                 pages.push(envelope);
             } else {
                 self.out.write(envelope, &self.api.secrets())?;
@@ -1885,7 +2019,7 @@ impl Call<'_> {
                 Error::timeout("Pagination deadline exceeded; use a longer --timeout")
             })??;
         }
-        if follow && self.out.collects_pages() {
+        if self.out.collects_pages() {
             self.out.write(
                 Envelope::new(
                     Some(200),
@@ -1927,40 +2061,86 @@ struct PageView {
 }
 
 /// The query change that fetches the next page, or `None` at the end.
-fn next_page(body: &Value, request: &Request) -> Result<Option<(String, String)>> {
-    let page = PageView::deserialize(body).unwrap_or_default();
-    if request.pagination_mode() == PaginationMode::Cursor
-        && (page.has_more.is_some() || page.next_cursor.is_some())
-    {
-        if page.has_more == Some(false) {
+fn next_page(
+    body: &Value,
+    request: &Request,
+    cursor_only: bool,
+) -> Result<Option<(String, String)>> {
+    let page =
+        PageView::deserialize(body).map_err(|_| Error::transport("Invalid pagination metadata"))?;
+    let query = |key: &str| {
+        request
+            .query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let limit = page.limit.or_else(|| query("limit")?.parse().ok());
+    let count = page.items.or(page.entries).unwrap_or_default();
+    let short = limit.is_some_and(|limit| (count as u64) < limit);
+    let cursor_mode = request.pagination_mode() == PaginationMode::Cursor
+        && query("pagination").is_some()
+        && (page.has_more.is_some() || page.next_cursor.is_some() || query("cursor").is_some());
+    if cursor_only || cursor_mode {
+        return page.cursor_step(query("cursor"), !cursor_only && short);
+    }
+    page.offset_step(request, count, short)
+}
+
+impl PageView {
+    fn cursor_step(
+        self,
+        current: Option<&str>,
+        infer_end: bool,
+    ) -> Result<Option<(String, String)>> {
+        if let Some(cursor) = self.next_cursor {
+            if cursor.is_empty()
+                || cursor.trim() != cursor
+                || cursor.chars().any(char::is_control)
+                || current == Some(cursor.as_str())
+            {
+                return Err(Error::transport(
+                    "Invalid cursor: pagination did not advance",
+                ));
+            }
+            if self.has_more != Some(false) {
+                return Ok(Some(("cursor".into(), cursor)));
+            }
+        }
+        if self.has_more == Some(false) || (self.has_more.is_none() && infer_end) {
             return Ok(None);
         }
-        if let Some(cursor) = page.next_cursor.filter(|cursor| !cursor.is_empty()) {
-            return Ok(Some(("cursor".into(), cursor)));
+        Err(Error::transport(
+            "API returned no cursor and did not confirm the end of pagination",
+        ))
+    }
+
+    fn offset_step(
+        self,
+        request: &Request,
+        count: usize,
+        short: bool,
+    ) -> Result<Option<(String, String)>> {
+        if count == 0 && self.has_more == Some(true) {
+            return Err(Error::transport("Pagination did not advance"));
         }
-        if page.has_more == Some(true) {
-            return Err(Error::transport(
-                "API indicates more pages but returned no cursor",
-            ));
+        if self.has_more == Some(false) || count == 0 {
+            return Ok(None);
         }
-        return Ok(None);
+        let offset = self.offset.or_else(|| request.offset()).unwrap_or(0);
+        let next = offset
+            .checked_add(count as u64)
+            .ok_or_else(|| Error::transport("Pagination overflow"))?;
+        if next <= request.offset().unwrap_or_default() {
+            return Err(Error::transport("Pagination did not advance"));
+        }
+        if self.total.is_some_and(|total| next >= total)
+            || (self.total.is_none() && self.has_more.is_none() && short)
+        {
+            return Ok(None);
+        }
+        Ok(Some(("offset".into(), next.to_string())))
     }
-    if page.has_more == Some(false) {
-        return Ok(None);
-    }
-    let Some(count) = page.items.or(page.entries).filter(|count| *count > 0) else {
-        return Ok(None);
-    };
-    let offset = page.offset.or_else(|| request.offset()).unwrap_or(0);
-    let next = offset
-        .checked_add(count as u64)
-        .ok_or_else(|| Error::transport("Pagination overflow"))?;
-    if page.total.is_some_and(|total| next >= total)
-        || page.limit.is_some_and(|limit| (count as u64) < limit)
-    {
-        return Ok(None);
-    }
-    Ok(Some(("offset".into(), next.to_string())))
 }
 
 #[cfg(test)]
@@ -2326,17 +2506,22 @@ mod tests {
     fn cursor_pagination_stops() {
         let request = list_request(&["payments", "list"]);
         assert!(
-            next_page(&json!({"has_more":false}), &request)
+            next_page(&json!({"has_more":false}), &request, false)
                 .unwrap()
                 .is_none()
         );
-        assert!(next_page(&json!({"has_more":true}), &request).is_err());
+        assert!(next_page(&json!({"has_more":true}), &request, false).is_err());
         assert_eq!(
-            next_page(&json!({"has_more":true,"next_cursor":"abc"}), &request).unwrap(),
+            next_page(
+                &json!({"has_more":true,"next_cursor":"abc"}),
+                &request,
+                false
+            )
+            .unwrap(),
             Some(("cursor".into(), "abc".into()))
         );
         assert!(
-            next_page(&json!({"items":[1,2]}), &request)
+            next_page(&json!({"items":[1,2]}), &request, false)
                 .unwrap()
                 .is_some()
         );
@@ -2352,32 +2537,51 @@ mod tests {
             "--query",
             "limit=2",
         ]);
+        for page in [
+            json!({"items":[],"has_more":true}),
+            json!({"items":[1],"offset":0}),
+        ] {
+            assert!(
+                next_page(&page, &request, false)
+                    .unwrap_err()
+                    .message
+                    .contains("did not advance")
+            );
+        }
+        assert_eq!(
+            next_page(&json!({"items":[1],"total":30}), &request, false).unwrap(),
+            Some(("offset".into(), "21".into()))
+        );
         assert_eq!(request.pagination_mode(), PaginationMode::Offset);
         assert_eq!(
-            next_page(&json!({"items":[1,2],"has_more":true}), &request).unwrap(),
+            next_page(&json!({"items":[1,2],"has_more":true}), &request, false).unwrap(),
             Some(("offset".into(), "22".into()))
         );
         assert_eq!(
-            next_page(&json!({"entries":[1,2],"offset":40}), &request).unwrap(),
+            next_page(&json!({"entries":[1,2],"offset":40}), &request, false).unwrap(),
             Some(("offset".into(), "42".into()))
         );
         assert!(
-            next_page(&json!({"items":[1],"limit":2}), &request)
+            next_page(&json!({"items":[1],"limit":2}), &request, false)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            next_page(&json!({"items":[1,2],"total":22}), &request)
+            next_page(&json!({"items":[1,2],"total":22}), &request, false)
                 .unwrap()
                 .is_none()
         );
-        assert!(next_page(&json!({"items":[]}), &request).unwrap().is_none());
         assert!(
-            next_page(&json!({"has_more":false,"items":[1,2]}), &request)
+            next_page(&json!({"items":[]}), &request, false)
                 .unwrap()
                 .is_none()
         );
-        assert!(next_page(&json!({"items":[1],"offset":u64::MAX}), &request).is_err());
+        assert!(
+            next_page(&json!({"has_more":false,"items":[1,2]}), &request, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(next_page(&json!({"items":[1],"offset":u64::MAX}), &request, false).is_err());
     }
 
     #[test]
@@ -2409,6 +2613,32 @@ mod tests {
             .line(&format!("data: {}", "x".repeat(MAX_EVENT_BYTES + 1)))
             .unwrap_err();
         assert_eq!(error.message, "Event exceeds 1 MiB");
+    }
+
+    #[test]
+    fn lookup_pairs_only_known_resources_with_reads_and_ignores_account_text() {
+        let mut scope = scope();
+        scope.account = Some("account\n$(id); --execute".into());
+        let id = Uuid::nil();
+        for (operation, path) in [
+            (OperationId::SettlePayment, "payments get"),
+            (OperationId::CancelPayment, "payments get"),
+            (OperationId::CreateTreasuryMovement, "payments get"),
+            (OperationId::RequestAQuote, "quotes get"),
+            (OperationId::CreateWebhook, "webhooks get"),
+            (OperationId::UpdateWallet, "wallets get"),
+        ] {
+            let state = SubmissionState::default();
+            state.remember_lookup(operation, Some(id), &scope);
+            assert_eq!(
+                state.lookup_command(),
+                Some(format!("voltage {path} {id} --org {ORG} --env {ENV}"))
+            );
+        }
+        let state = SubmissionState::default();
+        state.remember_lookup(OperationId::CreateSession, Some(id), &scope);
+        state.remember_lookup(OperationId::CreatePayment, None, &scope);
+        assert!(state.lookup_command().is_none());
     }
 
     #[test]
@@ -2588,6 +2818,22 @@ mod tests {
                 .unwrap()
                 .contains(WALLET)
         );
+        let path = dir.path().join(JOURNAL_DIR).join(format!("{id}.json"));
+        for (field, value) in [
+            ("resource_id", json!(WALLET)),
+            ("request_sha256", json!("bad")),
+        ] {
+            let mut damaged = serde_json::to_value(&record).unwrap();
+            damaged[field] = value;
+            std::fs::write(&path, damaged.to_string()).unwrap();
+            let error =
+                journal(&settings.dir, create_payment, &scope(), &body, id, terminal).unwrap_err();
+            assert_eq!(
+                error.message,
+                "Invalid recovery record for this resource ID"
+            );
+            assert!(matches!(error.recovery, Recovery::Automatic));
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::{
     cli::{ApiInvocation, GlobalFlags},
     config::{Credential, Scope},
     error::{ErrorDetail, ErrorKind},
-    output::{Envelope, Outcome, Output},
+    output::{Envelope, Outcome, Output, Page},
 };
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
@@ -110,9 +110,11 @@ pub async fn wallets(
     if !failed.is_empty() && failed.len() == organizations.len() {
         return Err(every_failed(failed));
     }
-    out.write(
+    out.read(
         Envelope::new(None, Value::Array(listed), None, Outcome::Retrieved),
         &[],
+        global.full_output || invocation.all,
+        Page::Complete,
     )?;
     if failed.is_empty() {
         Ok(())

@@ -4,13 +4,15 @@
 //! Diagnostics go to stderr so scripts can parse stdout.
 
 mod human;
+mod preview;
+pub(crate) use preview::Page;
 
 pub use human::{epoch_seconds, readable_amount, relative_time};
 
 use crate::{
-    Error, Result,
+    Error, Result, cli,
     config::{EXECUTE_VARIABLE, new_private},
-    error::{ErrorDetail, ErrorKind},
+    error::{ErrorDetail, ErrorKind, Recovery},
     style::{self, ColorChoice, Depth, Glyphs, Line, Role},
     terminal::{self, scrub_line},
 };
@@ -222,6 +224,7 @@ impl Envelope {
 
 /// Destination and rendering for result envelopes.
 pub struct Output {
+    headline: Vec<u8>,
     format: OutputFormat,
     show_secrets: bool,
     file: Option<File>,
@@ -258,6 +261,7 @@ impl Output {
     ) -> Result<Self> {
         let file = output_file.map(reserve_output_file).transpose()?;
         Ok(Self {
+            headline: Vec::new(),
             format,
             show_secrets,
             file,
@@ -376,6 +380,21 @@ impl Output {
         if !self.show_secrets {
             redact(&mut envelope.data, secrets);
         }
+        self.emit(&envelope, self.render(&envelope)?)
+    }
+
+    fn emit(&self, envelope: &Envelope, bytes: Vec<u8>) -> Result<()> {
+        if self.format.is_machine_readable() {
+            return write_stdout(&bytes);
+        }
+        write_stdout_styled(&bytes, self.color)?;
+        if let Some(next) = &envelope.next {
+            self.suggest(next);
+        }
+        Ok(())
+    }
+
+    fn render(&self, envelope: &Envelope) -> Result<Vec<u8>> {
         if self.format == OutputFormat::Table {
             // Styled as for a terminal; the stream strips styles when color is off there.
             let view = human::View {
@@ -386,17 +405,20 @@ impl Output {
                 depth: Depth::detect(|name| std::env::var(name).ok()),
                 ..human::View::plain()
             };
-            let mut buf = Vec::new();
-            human::render(&mut buf, &envelope, view)?;
-            write_stdout_styled(&buf, self.color)?;
-            if let Some(next) = &envelope.next {
-                self.suggest(next);
-            }
-            return Ok(());
+            let mut buf = self.headline.clone();
+            human::render(&mut buf, envelope, view)?;
+            return Ok(buf);
         }
-        let mut bytes = serde_json::to_vec(&envelope)?;
+        let mut bytes = serde_json::to_vec(envelope)?;
         bytes.push(b'\n');
-        write_stdout(&bytes)
+        Ok(bytes)
+    }
+
+    pub(crate) fn headline(&mut self, lines: &[Line]) {
+        for line in lines {
+            self.headline.extend_from_slice(line.as_str().as_bytes());
+            self.headline.push(b'\n');
+        }
     }
 }
 
@@ -494,17 +516,73 @@ struct ErrorBody<'a> {
     exit_code: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_command: Option<&'a str>,
     detail: Option<&'a ErrorDetail>,
+}
+
+/// Never turn an API reason, a saved name or the text of a hint into shell input.
+/// A read of a submitted resource takes priority over generic troubleshooting.
+fn recovery_command(error: &Error, lookup: Option<String>) -> Option<String> {
+    let help = || cli::recovery_help(std::env::args_os());
+    match error.recovery {
+        Recovery::CheckTokenSource => return None,
+        Recovery::CheckCredential => return Some("voltage auth status".into()),
+        Recovery::CheckScope => return Some("voltage context".into()),
+        Recovery::QuoteHelp => return Some("voltage quotes create --help".into()),
+        Recovery::ListOrganizations => return Some("voltage organizations list".into()),
+        Recovery::ListEnvironments(org) => {
+            return Some(format!("voltage environments list --org {org}"));
+        }
+        Recovery::ListWallets(org) => return Some(format!("voltage wallets list --org {org}")),
+        Recovery::ListWebhooks(org) => return Some(format!("voltage webhooks list --org {org}")),
+        Recovery::JournalLookup(ref target) => return Some(target.command()),
+        Recovery::VerifySubmission => return lookup,
+        Recovery::Automatic => {}
+    }
+    if let Some(command) = lookup {
+        return Some(command);
+    }
+    match &error.detail {
+        Some(ErrorDetail::Pending { resource_id, .. }) => {
+            return Some(format!("voltage payments get {resource_id}"));
+        }
+        Some(ErrorDetail::UncertainSubmission { .. }) => return None,
+        Some(ErrorDetail::WalletShortlist(_)) => return Some("voltage wallets list".into()),
+        _ => {}
+    }
+    match error.kind {
+        ErrorKind::Usage => Some(help()),
+        ErrorKind::Api
+            if error
+                .response_status()
+                .is_some_and(|s| (400..500).contains(&s)) =>
+        {
+            Some(help())
+        }
+        ErrorKind::Api | ErrorKind::Transport | ErrorKind::Timeout => {
+            Some("voltage context".into())
+        }
+        ErrorKind::Auth => Some("voltage auth status".into()),
+        ErrorKind::NotExecuted | ErrorKind::Interrupted => None,
+    }
 }
 
 /// Print an error to stderr in the format the selected output uses; `color` styles only the
 /// human report's labels.
-pub fn report_error(error: &Error, format: OutputFormat, color: ColorChoice) {
+pub fn report_error(
+    error: &Error,
+    format: OutputFormat,
+    color: ColorChoice,
+    lookup: Option<String>,
+) {
+    let command = recovery_command(error, lookup);
     let report = ErrorReport {
         error: ErrorBody {
             message: &error.message,
             exit_code: error.kind.exit_code(),
             hint: error.hint.as_deref(),
+            recovery_command: command.as_deref(),
             detail: error.detail.as_ref(),
         },
     };
@@ -518,7 +596,14 @@ pub fn report_error(error: &Error, format: OutputFormat, color: ColorChoice) {
         let step = Glyphs::detect(|name| std::env::var(name).ok()).step;
         style::write_stderr(color, &format!("{}\n", send_it(step).as_str()));
     } else {
-        style::write_stderr(color, &human_error(error, &body["error"]["detail"]));
+        let mut report = human_error(error, &body["error"]["detail"]);
+        if let Some(command) = command {
+            report.push_str(&format!(
+                "{} {command}\n",
+                style::paint(Role::Hint, "next:")
+            ));
+        }
+        style::write_stderr(color, &report);
     }
 }
 

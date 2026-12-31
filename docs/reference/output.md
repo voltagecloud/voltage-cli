@@ -2,6 +2,16 @@
 
 On a terminal, results are readable tables; when piped, they are JSON. `--json` forces JSON and `--output table|json|ndjson` selects explicitly.
 
+## Read previews
+
+Repeatable API and local reads print up to 100 rows and 65,536 bytes on stdout, including the final newline, wallet headline, styling and truncation notice. Tables say `Output truncated` even with `--quiet`. JSON and NDJSON add top-level `"truncated":true` and a `continuation` string. A preview exits successfully. Scripts that need complete results should check this flag.
+
+- When rows or bytes were omitted locally, repeat the same command with `--full-output` to print the complete response. The preview omits the next cursor because it would skip rows. If even one result or row cannot fit, its preview keeps only a short `id` or `payment_id` when available, otherwise `null`. The envelope keeps its resource ID.
+- When another page is available, add `--all` to the original list command. Keep the same filters and starting cursor or offset. On lists served in a single response, this preserves the original array or object.
+- If pagination is invalid, the preview reports `Continuation unavailable` and omits the cursor. Explicit `--all` fails at that page. Bills and paginated wallets never fall back to an offset. Without a next cursor, even a short or empty page needs `has_more: false` to confirm the end.
+
+Neither flag changes redaction. These limits exclude writes and dry runs, one-time results, login and key import, waits and invoice presentation, streams and watches, private output files, completions, dotenv output, feedback and help.
+
 ## Tables
 
 - Tables show up to seven of the fields a list's items share (ID, name, status, amount, and similar) with aligned columns, a result count, and the next cursor.
@@ -27,7 +37,7 @@ The JSON envelope is stable:
 {"http_status":202,"data":null,"resource_id":"PAYMENT_ID","outcome":"accepted"}
 ```
 
-API fields stay inside `data`. With `--all`, JSON output collects the pages into `data.pages`, and NDJSON writes one envelope per page as it arrives.
+API fields stay inside `data`. On paginated lists with `--all`, JSON output collects the pages into `data.pages`, and NDJSON writes one envelope per page as it arrives.
 
 ## Streams
 
@@ -37,6 +47,6 @@ On interactive stderr a payment wait reads as a timeline: `› Payment ID accept
 
 Human output and help are colored on a terminal: `error:` is red, `hint:` cyan, and `details:` dim, and color only marks a label, so the words read the same without it. `--color always|never` (or `--no-color`) decides; otherwise `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, `TERM=dumb`, and whether each stream is a terminal decide, in that order, separately for stdout and stderr. Help headers and usage are Voltage orange: 24-bit with `COLORTERM=truecolor`, 256-color on a `256color` terminal, and bold elsewhere; every other color is one of the 16 basic colors your terminal theme sets. JSON, NDJSON, `--output-file`, and completions are never colored, even with `--color always`.
 
-Human errors start with `error:`, which leads with the API's reason when it rejects a request with a client error (HTTP 4xx), and may include a safe `hint:` and an indented `details:` block of `field  value` lines. `--json` reports the complete API response in `error.detail`, and makes command-line parse errors machine-readable as well as runtime errors. A downstream consumer that closes stdout early is treated as successful pipeline completion.
+Human errors start with `error:`, which leads with the API's reason when it rejects a request with a client error (HTTP 4xx), and may include a safe `hint:` and an indented `details:` block of `field  value` lines. `--json` reports the complete API response in `error.detail`, and makes command-line parse errors machine-readable as well as runtime errors. A final `next:` line gives the [recovery command](exit-codes.md#recovery-command) when one is available. A downstream consumer that closes stdout early is treated as successful pipeline completion.
 
 Related: [scripting](../guides/scripting.md), [safety model](../concepts/safety-model.md#secrets-and-redaction).

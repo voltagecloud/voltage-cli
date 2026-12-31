@@ -6,6 +6,16 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 Version 0.3.0 will release these changes. Its date is set when it ships.
 
+### Output
+
+- Repeatable reads now preview up to 100 rows and 65,536 bytes on stdout. Use `--full-output` for one complete response or `--all` for the entire list.
+- Bills and paginated wallets now report `Continuation unavailable` when a short or empty page lacks both a next cursor and explicit confirmation that the list ended.
+
+### Error recovery
+
+- Recoverable errors now suggest a single read-only command on stderr. Machine errors include the same optional `error.recovery_command`. Payment lookups use the original ID even when the submission outcome is unknown.
+- Payment conflicts point to the original payment and scope. Checkout token read errors explain how to fix the input. Parse errors honor clustered output flags such as `-qojson`.
+
 ### Hold invoices
 
 - `payments settle --help` now shows only the supported `--preimage-file` input and removes the incorrect advice to supply a JSON body.
@@ -24,6 +34,8 @@ Version 0.3.0 will release these changes. Its date is set when it ships.
 - `ctutils` 0.4.5, whose constant-time comparisons no longer branch on secret values (RUSTSEC-2026-0385). It reaches the CLI through `sha2` and `digest`.
 
 ### Other changes
+
+- Switching from file storage to the keychain now reuses the new login for profile discovery within the same process. The OS can still prompt for keychain access.
 
 - `voltage context --format env` prints the effective organization, environment, and wallet as `VOLTAGE_*` dotenv lines, the names the `voltage-api` agent skill's helper reads, so a profile's scope can be handed to it. It leaves out unset values, never prints a credential, and fails with exit code 2 when more than one environment is selected.
 - A command that ignores a set `VOLTAGE_*` variable, because `--profile` or a flag such as `--wallet` takes precedence, says so on stderr with one `warning:` line per variable, even with `--quiet`. Before, only `voltage context` reported it, so the CLI and a tool that lets the variable win could act on different wallets in one shell. Stdout is unchanged. `auth import-key` and `profiles create`, which save what their flags name, do not warn about the flags they were given.

@@ -14,7 +14,7 @@ use crate::{
     error::{CredentialSources, ErrorKind},
     feedback::{self, Reporter},
     greeting,
-    output::{Envelope, NextStep, Output, OutputFormat, report_error, write_stdout},
+    output::{Envelope, NextStep, Output, OutputFormat, Page, report_error, write_stdout},
     pick,
     preimage::{self, Preimage},
     price::{PRICE_URL, PriceService},
@@ -75,7 +75,10 @@ pub async fn run() -> ExitCode {
             }
             process_exit(error.kind.exit_code())
         }
-        Err(error) => fail(error, format, color),
+        Err(error) => {
+            report_error(&error, format, color, submission.lookup_command());
+            process_exit(error.kind.exit_code())
+        }
     }
 }
 
@@ -84,9 +87,11 @@ fn fail_parse(failure: ParseFailure, json_errors: bool, color: ColorChoice) -> E
         ParseFailure::Validation(error) => {
             fail(error, OutputFormat::select(json_errors, None), color)
         }
-        ParseFailure::Clap(error) if error.use_stderr() && json_errors => {
-            fail(Error::usage(error.to_string()), OutputFormat::Json, color)
-        }
+        ParseFailure::Clap(error) if error.use_stderr() => fail(
+            Error::usage(cli::parse_message(&error)),
+            OutputFormat::select(json_errors, Some(OutputFormat::Table)),
+            color,
+        ),
         ParseFailure::Clap(error) => {
             let writes_stdout = !error.use_stderr();
             let exit_code = error.exit_code();
@@ -102,7 +107,7 @@ fn fail_parse(failure: ParseFailure, json_errors: bool, color: ColorChoice) -> E
 }
 
 fn fail(error: Error, format: OutputFormat, color: ColorChoice) -> ExitCode {
-    report_error(&error, format, color);
+    report_error(&error, format, color, None);
     process_exit(error.kind.exit_code())
 }
 
@@ -110,6 +115,38 @@ fn process_exit(code: i32) -> ExitCode {
     u8::try_from(code)
         .map(ExitCode::from)
         .unwrap_or(ExitCode::FAILURE)
+}
+
+impl LocalCommand {
+    /// Only repeatable results can safely be replaced by a preview.
+    fn read_page(&self) -> Option<Page> {
+        match self {
+            Self::Profiles {
+                command: ProfileCommand::List,
+            } => Some(Page::Profiles),
+            Self::Profiles {
+                command: ProfileCommand::Get { .. },
+            }
+            | Self::Auth {
+                command: AuthCommand::Status,
+            }
+            | Self::Context(_)
+            | Self::Organizations { .. }
+            | Self::Environments { .. }
+            | Self::Price(_)
+            | Self::Convert(_) => Some(Page::Complete),
+            Self::Login(_)
+            | Self::Logout(_)
+            | Self::Auth {
+                command: AuthCommand::ImportKey(_),
+            }
+            | Self::Profiles {
+                command: ProfileCommand::Create { .. } | ProfileCommand::Delete { .. },
+            }
+            | Self::Feedback(_)
+            | Self::Completions { .. } => None,
+        }
+    }
 }
 
 async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result<()> {
@@ -145,7 +182,7 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
         Ok(query) => {
             let mut out = output(true)?;
             let envelope = query.run(&global).await?;
-            return out.write(envelope, &[]);
+            return out.read(envelope, &[], global.full_output, Page::Complete);
         }
         Err(command) => command,
     };
@@ -164,19 +201,7 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
             let mut out = output(!execution.describes())?;
             api::execute(&api, execution, &global, resolver, &session.scope, &mut out).await
         }
-        // Dotenv lines for another tool, not a result envelope.
-        Command::Local(LocalCommand::Context(ContextFlags {
-            format: Some(ContextFormat::Env),
-        })) => write_stdout(
-            context::inspect(&session.settings, &global)?
-                .dotenv()?
-                .as_bytes(),
-        ),
-        Command::Local(local) => {
-            let mut out = output(true)?;
-            let envelope = session.local(local).await?;
-            out.write(envelope, &[])
-        }
+        Command::Local(local) => session.write_local(local, output).await,
         Command::GeneratePreimage(_) => Err(Error::usage("This command needs no configuration")),
     }
 }
@@ -299,6 +324,31 @@ impl<'a> Session<'a> {
             flags: self.global,
             submission: self.submission,
             credential_sources: self.credential_sources,
+        }
+    }
+
+    async fn write_local(
+        &mut self,
+        command: LocalCommand,
+        output: impl FnOnce(bool) -> Result<Output>,
+    ) -> Result<()> {
+        // Dotenv is a separate wire format and does not reserve an envelope file.
+        if let LocalCommand::Context(ContextFlags {
+            format: Some(ContextFormat::Env),
+        }) = command
+        {
+            return write_stdout(
+                context::inspect(&self.settings, self.global)?
+                    .dotenv()?
+                    .as_bytes(),
+            );
+        }
+        let mut out = output(true)?;
+        let page = command.read_page();
+        let envelope = self.local(command).await?;
+        match page {
+            Some(page) => out.read(envelope, &[], self.global.full_output, page),
+            None => out.write(envelope, &[]),
         }
     }
 
