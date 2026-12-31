@@ -7,6 +7,8 @@ voltage payments list --profile prod --json | jq '.data.items[].status'
 voltage context --json | jq -r '.data.organization_id.value'
 ```
 
+The first example reads only the displayed rows. For complete results, check the envelope for [output limits](../reference/output.md#default-output-limits) before extracting fields. Use `--full-output` for one complete response or `--all` for an entire list.
+
 To hand a profile's organization, environment, and wallet to a tool that reads `VOLTAGE_*` variables, use [`voltage context --format env`](login-and-profiles.md#hand-the-scope-to-another-tool).
 
 ## Send changes from a script

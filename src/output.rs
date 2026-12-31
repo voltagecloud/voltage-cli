@@ -3,7 +3,10 @@
 //! Every successful command writes one or more envelopes to stdout or to a private file.
 //! Diagnostics go to stderr so scripts can parse stdout.
 
+mod budget;
 mod human;
+
+pub use budget::Budget;
 
 pub use human::{epoch_seconds, readable_amount, relative_time};
 
@@ -223,6 +226,7 @@ impl Envelope {
 /// Destination and rendering for result envelopes.
 pub struct Output {
     format: OutputFormat,
+    budget: Budget,
     show_secrets: bool,
     file: Option<File>,
     color: ColorChoice,
@@ -255,10 +259,12 @@ impl Output {
         output_file: Option<&Path>,
         color: ColorChoice,
         quiet: bool,
+        budget: Budget,
     ) -> Result<Self> {
         let file = output_file.map(reserve_output_file).transpose()?;
         Ok(Self {
             format,
+            budget,
             show_secrets,
             file,
             color,
@@ -376,27 +382,27 @@ impl Output {
         if !self.show_secrets {
             redact(&mut envelope.data, secrets);
         }
-        if self.format == OutputFormat::Table {
+        let table = (self.format == OutputFormat::Table).then(|| {
             // Styled as for a terminal; the stream strips styles when color is off there.
-            let view = human::View {
+            human::View {
                 width: terminal::width(),
                 color: true,
                 cards: std::io::stdout().is_terminal(),
                 glyphs: Glyphs::detect(|name| std::env::var(name).ok()),
                 depth: Depth::detect(|name| std::env::var(name).ok()),
                 ..human::View::plain()
-            };
-            let mut buf = Vec::new();
-            human::render(&mut buf, &envelope, view)?;
-            write_stdout_styled(&buf, self.color)?;
+            }
+        });
+        let rendered = self.budget.render(&mut envelope, table)?;
+        if table.is_some() {
+            write_stdout_styled(&rendered, self.color)?;
             if let Some(next) = &envelope.next {
                 self.suggest(next);
             }
-            return Ok(());
+            Ok(())
+        } else {
+            write_stdout(&rendered)
         }
-        let mut bytes = serde_json::to_vec(&envelope)?;
-        bytes.push(b'\n');
-        write_stdout(&bytes)
     }
 }
 

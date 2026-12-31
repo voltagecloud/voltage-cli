@@ -67,6 +67,9 @@ pub struct GlobalFlags {
     /// Output format
     #[arg(short = 'o', long, global = true, value_enum, help_heading = "Output")]
     pub output: Option<OutputFormat>,
+    /// Print the complete current response without fetching additional pages
+    #[arg(long, global = true, help_heading = "Output")]
+    pub full_output: bool,
     /// Save the complete response to a new owner-only file
     #[arg(long, global = true, value_name = "PATH", help_heading = "Output")]
     pub output_file: Option<PathBuf>,
@@ -854,7 +857,8 @@ impl Invocation {
 
     fn from_matches(root: &ArgMatches) -> Result<Self> {
         let (path, leaf) = leaf(root);
-        let global = parse::<GlobalFlags>(leaf)?;
+        let mut global = parse::<GlobalFlags>(leaf)?;
+        global.full_output |= leaf.try_get_one::<bool>("all_at_once").ok().flatten() == Some(&true);
         let command = match LocalCommand::from_arg_matches(root) {
             Ok(local) => Command::Local(local),
             Err(_) if path == GENERATE_PREIMAGE => Command::GeneratePreimage(parse(leaf)?),
@@ -1182,7 +1186,7 @@ fn generate_preimage_command() -> ClapCommand {
 
 /// The command for one operation: its positional target, documented filters, and options.
 /// `--all` pages through a list that takes `--limit`. A list without paging accepts `--all`
-/// too and ignores it, because its one response already holds every item.
+/// too, to print its entire response without following pages.
 fn list_args(cmd: ClapCommand, operation: &Operation) -> ClapCommand {
     if operation.has_parameter("limit") {
         PaginationFlags::augment_args(cmd)
@@ -1193,12 +1197,12 @@ fn list_args(cmd: ClapCommand, operation: &Operation) -> ClapCommand {
     }
 }
 
-/// `--all` on a list without paging, such as `environments list`: accepted and ignored.
+/// `--all` on a list without paging, such as `environments list`: show the complete response.
 fn all_at_once_arg() -> Arg {
     Arg::new("all_at_once")
         .long("all")
         .action(ArgAction::SetTrue)
-        .help("No effect: this list shows every item at once")
+        .help("Show every item without an output limit")
         .help_heading("Query")
 }
 

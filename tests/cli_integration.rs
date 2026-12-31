@@ -9644,3 +9644,170 @@ async fn hold_preimage_files_are_refused_where_private_files_cannot_be_guarantee
     assert!(!path.exists());
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn piped_page_previews_never_point_past_omitted_rows() {
+    let (server, dir) = fixture().await;
+    let rows = vec![json!({"id":RESOURCE}); 101];
+    let page = json!({"items":rows,"next_cursor":"skip-tail","has_more":true});
+    server
+        .register(route("GET", payments_path()).respond_with(ok(page.clone())))
+        .await;
+    let run = |format: &str, extra: &[&str]| {
+        Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .args([
+                "payments", "list", "--org", ORG, "--env", ENV, "--quiet", "--output", format,
+            ])
+            .args(extra)
+            .assert()
+            .success()
+    };
+    for format in ["json", "ndjson"] {
+        let result = run(format, &[]);
+        assert_eq!(stdout(&result).lines().count(), 1);
+        let shown = json_stdout(&result);
+        assert_eq!(shown["truncated"], true);
+        assert_eq!(shown["data"]["items"].as_array().unwrap().len(), 100);
+        assert!(!stdout(&result).contains("skip-tail"));
+        assert_eq!(shown["continuation"], "--full-output");
+        let full = run(format, &[shown["continuation"].as_str().unwrap()]);
+        assert_eq!(json_stdout(&full)["data"], page);
+    }
+    let table = stdout(&run("table", &[]));
+    assert!(table.contains("100 results."));
+    assert!(table.contains("Output truncated. Add --full-output"));
+    assert!(!table.contains("skip-tail"));
+    assert!(stdout(&run("table", &["--full-output"])).contains("101 results."));
+}
+
+#[tokio::test]
+async fn unpaginated_all_keeps_the_array_contract() {
+    let (server, dir) = fixture().await;
+    let run = |extra: &[&str]| {
+        cli(dir.path(), &server)
+            .args(["webhooks", "list", "--org", ORG, "--env", ENV])
+            .args(extra)
+            .assert()
+            .success()
+    };
+    let path = format!("/organizations/{ORG}/webhooks");
+    let rows = vec![json!({"id": RESOURCE}); 101];
+    route("GET", path)
+        .respond_with(in_order(vec![
+            ok(json!(&rows[..100])),
+            ok(json!(rows)),
+            ok(json!(rows)),
+        ]))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let exact = json_stdout(&run(&[]));
+    assert!(exact.get("truncated").is_none());
+    assert_eq!(exact["data"], json!(&rows[..100]));
+    let partial = json_stdout(&run(&[]));
+    assert_eq!(partial["truncated"], true);
+    assert_eq!(partial["data"], exact["data"]);
+    assert_eq!(json_stdout(&run(&["--all"]))["data"], json!(rows));
+}
+
+#[tokio::test]
+async fn oversized_payment_keeps_its_id_and_full_output_still_redacts() {
+    let (server, dir) = fixture().await;
+    let text = "é".repeat(40000);
+    server
+        .register(route("GET", payment_path()).respond_with(ok(json!({
+            "id":RESOURCE,"description":text,"secret":"hidden-value"
+        }))))
+        .await;
+    let run = |extra: &[&str]| {
+        Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .args(["payments", "get", RESOURCE, "--org", ORG, "--env", ENV])
+            .args(extra)
+            .assert()
+            .success()
+    };
+    let shown = json_stdout(&run(&[]));
+    assert_eq!(shown["data"], json!({"id":RESOURCE}));
+    assert_eq!(shown["truncated"], true);
+    let table = stdout(&run(&["--output", "table"]));
+    assert!(table.contains(RESOURCE) && table.contains("--full-output"));
+    assert!(table.len() <= 65536);
+    let full = json_stdout(&run(&["--full-output"]));
+    assert_eq!(full["data"]["description"], text);
+    assert_eq!(full["data"]["secret"], "[REDACTED]");
+}
+
+#[tokio::test]
+async fn one_time_secret_larger_than_the_budget_is_written_once_without_replay_advice() {
+    let (server, dir) = fixture().await;
+    let secret = "x".repeat(70000);
+    respond_once(
+        &server,
+        Mock::given(method("POST")),
+        accepted().set_body_json(json!({"id":RESOURCE,"shared_secret":secret})),
+    )
+    .await;
+    let result = cli(dir.path(), &server)
+        .args([
+            "webhooks",
+            "keys",
+            "rotate",
+            RESOURCE,
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--show-secrets",
+        ])
+        .assert()
+        .success();
+    let shown = json_stdout(&result);
+    assert_eq!(shown["data"]["shared_secret"], secret);
+    assert!(shown.get("continuation").is_none());
+    assert!(shown.get("truncated").is_none());
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn server_page_hint_fetches_all_pages_with_the_same_filters() {
+    let (server, dir) = fixture().await;
+    let filtered = || route("GET", payments_path()).and(query_param("statuses[]", "completed"));
+    filtered()
+        .and(query_param_is_missing("cursor"))
+        .respond_with(ok(json!({
+            "items":[{"id":RESOURCE}], "has_more":true, "next_cursor":"next"
+        })))
+        .mount(&server)
+        .await;
+    respond_once(
+        &server,
+        filtered().and(query_param("cursor", "next")),
+        ok(json!({"items":[{"id":WALLET}], "has_more":false})),
+    )
+    .await;
+    let run = |extra: &[&str]| {
+        Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .args([
+                "payments",
+                "list",
+                "--org",
+                ORG,
+                "--env",
+                ENV,
+                "--statuses",
+                "completed",
+            ])
+            .args(extra)
+            .assert()
+            .success()
+    };
+    let first = json_stdout(&run(&[]));
+    assert_eq!(first["data"]["next_cursor"], "next");
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["continuation"], "--all");
+    assert!(stdout(&run(&["--output", "table"])).contains("Output truncated. Add --all"));
+    let full = json_stdout(&run(&[first["continuation"].as_str().unwrap()]));
+    assert_eq!(full["data"]["pages"][1]["data"]["items"][0]["id"], WALLET);
+    assert!(full.get("truncated").is_none());
+    server.verify().await;
+}

@@ -2,6 +2,19 @@
 
 On a terminal, results are readable tables; when piped, they are JSON. `--json` forces JSON and `--output table|json|ndjson` selects explicitly.
 
+## Default output limits
+
+A repeatable read prints at most **100 rows and 65,536 bytes** by default, including the final newline. The same limits apply to pipes, JSON, NDJSON and tables. Tables count styling before color removal. Lists keep a prefix of whole rows. If even one row or a single result does not fit, the CLI keeps the envelope, including `resource_id`, and shows only short top-level `id` and `payment_id` strings when available. Otherwise `data` is null.
+
+A preview still exits successfully. Tables say `Output truncated` even with `--quiet`. JSON and NDJSON add top-level `"truncated":true` and a `continuation` string. Check it before processing `data`.
+
+- `--full-output` means the CLI omitted part of this response. Add that flag to the same read with the same scope, filters and starting cursor or offset. A server cursor would skip omitted rows, so a shortened page leaves it out. Use JSON for every field. The read runs again and the underlying data can change.
+- `--all` means the page fit but the server indicated more results. Add that flag to the same list command to include this page and follow pagination. On lists without pagination it prints the entire list in its usual shape.
+
+`--full-output` removes the local limit and leaves server pagination intact. Check the returned page metadata when paging manually. Neither flag changes redaction. The budget limits stdout, not network traffic or memory.
+
+Changes and previews of changes, login and credential import, one-time outputs, payment waits and invoice presentation, watches, event streams, and `--output-file` keep their existing output. Completion scripts, dotenv lines, feedback and help also keep their own formats. Never repeat a change to retrieve output.
+
 ## Tables
 
 - Tables show up to seven of the fields a list's items share (ID, name, status, amount, and similar) with aligned columns, a result count, and the next cursor.

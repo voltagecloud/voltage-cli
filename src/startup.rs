@@ -14,7 +14,7 @@ use crate::{
     error::{CredentialSources, ErrorKind},
     feedback::{self, Reporter},
     greeting,
-    output::{Envelope, NextStep, Output, OutputFormat, report_error, write_stdout},
+    output::{Budget, Envelope, NextStep, Output, OutputFormat, report_error, write_stdout},
     pick,
     preimage::{self, Preimage},
     price::{PRICE_URL, PriceService},
@@ -121,6 +121,7 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
         clap_complete::generate(shell, &mut cli::command(), BINARY_NAME, &mut script);
         return write_stdout(&script);
     }
+    let budget = read_budget(&command, &global);
     // `reserve` is false for a description, which goes to stdout and never reserves the file.
     let output = |reserve: bool| {
         Output::new(
@@ -129,6 +130,7 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
             global.output_file.as_deref().filter(|_| reserve),
             global.color(),
             global.quiet,
+            budget,
         )
     };
     // Feedback needs neither configuration nor credentials.
@@ -181,6 +183,45 @@ async fn execute(invocation: Invocation, submission: &SubmissionState) -> Result
     }
 }
 
+/// Only repeatable reads may advise requesting the response again.
+fn read_budget(command: &Command, global: &GlobalFlags) -> Budget {
+    if global.full_output {
+        return Budget::Unlimited;
+    }
+    match command {
+        Command::Api(api)
+            if api.operation.method.is_read_only()
+                && !api.all
+                && api.watch.is_none()
+                && api.wait.is_none()
+                && !api.presents_invoice() =>
+        {
+            if api.operation.has_parameter("limit") && !api.all_orgs {
+                Budget::Page
+            } else {
+                Budget::Read
+            }
+        }
+        Command::Local(LocalCommand::Profiles {
+            command: ProfileCommand::List,
+        }) => Budget::Profiles,
+        Command::Local(
+            LocalCommand::Organizations { .. }
+            | LocalCommand::Environments { .. }
+            | LocalCommand::Profiles {
+                command: ProfileCommand::Get { .. },
+            }
+            | LocalCommand::Context(_)
+            | LocalCommand::Auth {
+                command: AuthCommand::Status,
+            }
+            | LocalCommand::Price(_)
+            | LocalCommand::Convert(_),
+        ) => Budget::Read,
+        _ => Budget::Unlimited,
+    }
+}
+
 /// `payments generate-preimage`: preview by default, then create the private file named by
 /// `--output-file` and report only its hash. Nothing is written, drawn, or reserved on a preview.
 fn generate_preimage(flags: &GeneratePreimageFlags, global: &GlobalFlags) -> Result<()> {
@@ -197,6 +238,7 @@ fn generate_preimage(flags: &GeneratePreimageFlags, global: &GlobalFlags) -> Res
         None,
         global.color(),
         global.quiet,
+        Budget::Unlimited,
     )?;
     if !execute {
         preimage::check_new(path)?;

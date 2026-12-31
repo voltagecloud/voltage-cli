@@ -284,7 +284,7 @@ fn status_role(status: &str) -> Option<Role> {
 }
 
 /// A bare array, or a page's `items` or `entries`.
-fn list_items(data: &Value) -> Option<&[Value]> {
+pub(super) fn list_items(data: &Value) -> Option<&[Value]> {
     data.as_array()
         .or_else(|| data.get("items").and_then(Value::as_array))
         .or_else(|| data.get("entries").and_then(Value::as_array))
