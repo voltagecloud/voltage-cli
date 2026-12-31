@@ -7,6 +7,7 @@
 
 use crate::{
     Error, Result,
+    error::Recovery,
     secret::Secret,
     terminal::{Terminal, read_detached},
 };
@@ -307,8 +308,11 @@ pub(crate) const WEBHOOK_HINT: &str =
 
 impl Scope {
     pub fn require_org(&self) -> Result<Uuid> {
-        self.org
-            .ok_or_else(|| Error::usage("--org is required").with_hint(ORGANIZATION_HINT))
+        self.org.ok_or_else(|| {
+            Error::usage("--org is required")
+                .with_hint(ORGANIZATION_HINT)
+                .with_recovery(Recovery::ListOrganizations)
+        })
     }
 
     /// Operations bound to one environment refuse an ambiguous list.
@@ -317,7 +321,11 @@ impl Scope {
             [env] => Ok(*env),
             _ => Err(
                 Error::usage("Exactly one --env is required for this operation")
-                    .with_hint(ENVIRONMENT_HINT),
+                    .with_hint(ENVIRONMENT_HINT)
+                    .with_recovery(
+                        self.org
+                            .map_or(Recovery::ListOrganizations, Recovery::ListEnvironments),
+                    ),
             ),
         }
     }

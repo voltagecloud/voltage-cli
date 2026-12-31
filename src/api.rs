@@ -16,7 +16,7 @@ use crate::{
         read_secret, shell_word,
     },
     dry_run, durable,
-    error::{CredentialSources, ErrorDetail, ErrorKind, ResponseLimit},
+    error::{CredentialSources, ErrorDetail, ErrorKind, Recovery, ResponseLimit},
     input::{PaginationMode, Request, check_settlement},
     output::{Envelope, LiveScreen, NextStep, Outcome, Output},
     payment::{Currency, PaymentDirection, PaymentView, ReceiveKind, WaitProgress, WaitTarget},
@@ -111,6 +111,17 @@ impl Authorization {
 
     /// The next step when the API rejects this credential (401) or what it can reach (403).
     /// Checkout tokens are never the account credential, so they name their own source.
+    fn rejection_recovery(&self, status: u16) -> Recovery {
+        match (self, status) {
+            (Self::Account(..), 401) => Recovery::CheckCredential,
+            (Self::Account(..), 403) => Recovery::CheckScope,
+            (Self::CheckoutSession(_) | Self::CheckoutStream(_), 401 | 403) => {
+                Recovery::CheckTokenSource
+            }
+            _ => Recovery::Automatic,
+        }
+    }
+
     fn rejection_hint(&self, status: u16) -> Option<Cow<'static, str>> {
         let hint = match (self, status) {
             (Self::Account(ApiCredential::ApiKey(_), _), 401) => {
@@ -168,7 +179,10 @@ async fn checkout_token(invocation: &ApiInvocation, variable: &str) -> Result<Se
         .ok()
         .map(Secret::new)
         .filter(|secret| !secret.expose().trim().is_empty())
-        .ok_or_else(|| Error::auth(format!("Supply --token-file or {variable}")))
+        .ok_or_else(|| Error {
+            recovery: Recovery::CheckTokenSource,
+            ..Error::auth(format!("Supply --token-file or {variable}"))
+        })
 }
 
 struct Response {
@@ -301,6 +315,7 @@ impl Api {
                 Error {
                     response_status: Some(status),
                     retry_after,
+                    recovery: self.authorization.rejection_recovery(status),
                     hint: self.authorization.rejection_hint(status),
                     // Only the sources are attached: an HTTP detail would make an HTML 404
                     // read as a missing resource.
@@ -329,9 +344,13 @@ impl Api {
             } else {
                 status
             };
-            let hint = self.authorization.rejection_hint(rejected_as);
-            if let Some(hint) = hint.or_else(|| rejection.hint().map(Cow::Borrowed)) {
-                error = error.with_hint(hint);
+            if (400..500).contains(&status) {
+                error.recovery = self.authorization.rejection_recovery(rejected_as);
+                if let Some(hint) = self.authorization.rejection_hint(rejected_as) {
+                    error = error.with_hint(hint);
+                } else if let Some(hint) = rejection.hint() {
+                    error = error.with_hint(hint).with_recovery(Recovery::QuoteHelp);
+                }
             }
             error.retry_after = retry_after;
             return Err(error
@@ -375,10 +394,14 @@ impl Api {
             })?;
         let status = response.status().as_u16();
         if !response.status().is_success() {
-            return Err(Error::new(
-                ErrorKind::for_http_status(status),
-                format!("Event stream returned HTTP {status}"),
-            ));
+            return Err(Error {
+                recovery: self.authorization.rejection_recovery(status),
+                hint: self.authorization.rejection_hint(status),
+                ..Error::new(
+                    ErrorKind::for_http_status(status),
+                    format!("Event stream returned HTTP {status}"),
+                )
+            });
         }
         if !response
             .headers()
@@ -667,6 +690,11 @@ pub async fn execute(
         Run::Read(read) => {
             if matches!(read.then, ReadThen::Watch { .. }) {
                 resolver.submission.watching();
+            }
+            if operation.id == OperationId::GetPayment {
+                resolver
+                    .submission
+                    .remember_lookup(operation.id, invocation.resource_id, scope);
             }
             call.read(read).await
         }
@@ -1167,6 +1195,11 @@ impl Call<'_> {
         }
         self.prepare_recovery(mutation.journal_id).await?;
         submission.record(operation.id, self.request.resource_id, scope);
+        submission.remember_lookup(
+            operation.id,
+            self.invocation.resource_id.or(self.request.resource_id),
+            scope,
+        );
         let sent = self
             .api
             .send(
@@ -1256,6 +1289,11 @@ fn uncertain(mut error: Error, request: &Request, scope: &Scope) -> Error {
             scope.org,
             scope.envs.clone(),
         ));
+    } else if error
+        .response_status()
+        .is_some_and(|status| !(400..500).contains(&status))
+    {
+        return error.and_hint("The change may have been applied. Verify the original resource or contact support before deciding what to do next.");
     }
     error
 }
@@ -1448,6 +1486,8 @@ fn journal(
 #[derive(Default)]
 pub struct SubmissionState {
     write: OnceLock<SubmittedWrite>,
+    /// The original target, independent of any ID returned by the API.
+    lookup: OnceLock<ResourceLookup>,
     /// A change to a saved login whose server side may be done but whose local side is not.
     /// Cleared only once the local side is done, never on drop: Ctrl-C drops the command
     /// before the interruption is reported.
@@ -1478,7 +1518,50 @@ struct SubmittedWrite {
     environment_ids: Vec<Uuid>,
 }
 
+struct ResourceLookup {
+    read: OperationId,
+    id: Uuid,
+    org: Uuid,
+    env: Option<Uuid>,
+}
+
 impl SubmissionState {
+    /// Only pair operations with a known read of the same resource. In particular,
+    /// a journal ID need not identify a payment, even when the body contains one.
+    fn remember_lookup(&self, operation: OperationId, id: Option<Uuid>, scope: &Scope) {
+        let (Some(id), Some(org)) = (id, scope.org) else {
+            return;
+        };
+        let read = match operation {
+            op if op.supports_wait() => OperationId::GetPayment,
+            OperationId::SettlePayment | OperationId::CancelPayment => OperationId::GetPayment,
+            OperationId::RequestAQuote => OperationId::GetAQuoteAsUser,
+            OperationId::CreateWebhook
+            | OperationId::UpdateWebhook
+            | OperationId::DeleteWebhook => OperationId::GetWebhook,
+            OperationId::DeleteWallet | OperationId::UpdateWallet | OperationId::CreateWallet => {
+                OperationId::GetWallet
+            }
+            _ => return,
+        };
+        let env = match scope.envs.as_slice() {
+            [env] => Some(*env),
+            _ => None,
+        };
+        let _ = self.lookup.set(ResourceLookup { read, id, org, env });
+    }
+
+    /// Use registry names and UUIDs only. Do not copy account names or URLs.
+    pub(crate) fn lookup_command(&self) -> Option<String> {
+        let target = self.lookup.get()?;
+        let path = operation(target.read).command.join(" ");
+        let mut command = format!("voltage {path} {} --org {}", target.id, target.org);
+        if let Some(env) = target.env {
+            command.push_str(&format!(" --env {env}"));
+        }
+        Some(command)
+    }
+
     /// A command sends at most one mutation, so the first record is the only one.
     fn record(&self, operation: OperationId, resource_id: Option<Uuid>, scope: &Scope) {
         let _ = self.write.set(SubmittedWrite {
@@ -2409,6 +2492,32 @@ mod tests {
             .line(&format!("data: {}", "x".repeat(MAX_EVENT_BYTES + 1)))
             .unwrap_err();
         assert_eq!(error.message, "Event exceeds 1 MiB");
+    }
+
+    #[test]
+    fn lookup_pairs_only_known_resources_with_reads_and_ignores_account_text() {
+        let mut scope = scope();
+        scope.account = Some("account\n$(id); --execute".into());
+        let id = Uuid::nil();
+        for (operation, path) in [
+            (OperationId::SettlePayment, "payments get"),
+            (OperationId::CancelPayment, "payments get"),
+            (OperationId::CreateTreasuryMovement, "payments get"),
+            (OperationId::RequestAQuote, "quotes get"),
+            (OperationId::CreateWebhook, "webhooks get"),
+            (OperationId::UpdateWallet, "wallets get"),
+        ] {
+            let state = SubmissionState::default();
+            state.remember_lookup(operation, Some(id), &scope);
+            assert_eq!(
+                state.lookup_command(),
+                Some(format!("voltage {path} {id} --org {ORG} --env {ENV}"))
+            );
+        }
+        let state = SubmissionState::default();
+        state.remember_lookup(OperationId::CreateSession, Some(id), &scope);
+        state.remember_lookup(OperationId::CreatePayment, None, &scope);
+        assert!(state.lookup_command().is_none());
     }
 
     #[test]

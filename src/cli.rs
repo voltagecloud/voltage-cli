@@ -20,7 +20,7 @@ use clap::{
     Arg, ArgAction, ArgMatches, Args, Command as ClapCommand, FromArgMatches, Subcommand,
     ValueEnum,
     builder::{PossibleValuesParser, TypedValueParser},
-    error::ErrorKind,
+    error::{ContextKind, ErrorKind},
 };
 use clap_complete::Shell;
 use std::{
@@ -879,17 +879,95 @@ pub enum ParseFailure {
     Validation(Error),
 }
 
-/// `--json` affects parse-error rendering only when ordinary parsing cannot produce globals.
+/// Detect machine output for parse errors when ordinary parsing cannot produce globals.
 /// Stop at `--` so a positional value with that spelling is not treated as an option.
 pub fn json_errors_requested<I, T>(args: I) -> bool
 where
     I: IntoIterator<Item = T>,
     T: AsRef<OsStr>,
 {
-    args.into_iter()
-        .skip(1)
-        .take_while(|arg| arg.as_ref() != OsStr::new("--"))
-        .any(|arg| arg.as_ref() == OsStr::new("--json"))
+    let mut output_value = false;
+    for arg in args.into_iter().skip(1) {
+        match arg.as_ref().to_str() {
+            Some("--") => break,
+            Some(
+                "--json" | "--output=json" | "--output=ndjson" | "-ojson" | "-ondjson" | "-o=json"
+                | "-o=ndjson",
+            ) => return true,
+            Some("json" | "ndjson") if output_value => return true,
+            arg => output_value = matches!(arg, Some("--output" | "-o")),
+        }
+    }
+    false
+}
+
+/// Use only names from the command tree. Never reuse a flag, a value or argv[0].
+pub(crate) fn recovery_help(args: impl Iterator<Item = OsString>) -> String {
+    let root = command();
+    let mut current = &root;
+    let mut help = String::from("voltage");
+    let mut args = args.skip(1).take_while(|arg| arg != "--");
+    while let Some(arg) = args.next() {
+        if let Some(flag) = arg.to_str().and_then(|arg| arg.strip_prefix("--")) {
+            if root
+                .get_arguments()
+                .any(|a| a.get_long() == Some(flag) && a.get_action().takes_values())
+            {
+                args.next();
+            }
+            continue;
+        }
+        if let Some(sub) = current.find_subcommand(arg.to_string_lossy().as_ref()) {
+            help.push(' ');
+            help.push_str(sub.get_name());
+            current = sub;
+        }
+    }
+    help.push_str(" --help");
+    help
+}
+
+/// Clap can include a literal token, URL or inline request body in its diagnostic.
+/// Keep parser-owned option names and suggestions without printing supplied values.
+pub(crate) fn parse_message(error: &clap::Error) -> String {
+    match error.kind() {
+        ErrorKind::InvalidSubcommand => {
+            if let Some(name) = error.get(ContextKind::SuggestedSubcommand) {
+                return format!("Unrecognized subcommand. A similar subcommand exists: '{name}'");
+            }
+            "Unrecognized subcommand".into()
+        }
+        ErrorKind::UnknownArgument => {
+            let flag = error
+                .get(ContextKind::InvalidArg)
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let name = flag.split('=').next().unwrap_or_default();
+            if name.starts_with("--") && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+                format!("Unexpected argument {name}")
+            } else {
+                "Unexpected argument".into()
+            }
+        }
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation | ErrorKind::InvalidUtf8 => {
+            match error.get(ContextKind::InvalidArg) {
+                Some(arg) => match error.get(ContextKind::ValidValue) {
+                    Some(values) => format!("Invalid value for {arg}. Possible values: {values}"),
+                    None => format!("Invalid value for {arg}"),
+                },
+                None => "Invalid argument value".into(),
+            }
+        }
+        ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            "This command requires a subcommand".into()
+        }
+        ErrorKind::MissingRequiredArgument | ErrorKind::ArgumentConflict => error
+            .to_string()
+            .trim_start_matches("error: ")
+            .trim()
+            .to_owned(),
+        _ => "Invalid arguments".into(),
+    }
 }
 
 /// A command line as an issue report shows it: `voltage`, the subcommand words, and each
@@ -1811,6 +1889,20 @@ mod tests {
     fn json_is_only_detected_as_an_option_before_the_argument_terminator() {
         assert!(json_errors_requested(["voltage", "--json", "paymnts"]));
         assert!(json_errors_requested(["voltage", "paymnts", "--json"]));
+        assert!(json_errors_requested([
+            "voltage", "-o", "ndjson", "paymnts"
+        ]));
+        assert!(json_errors_requested([
+            "voltage",
+            "--output=json",
+            "paymnts"
+        ]));
+        assert!(!json_errors_requested([
+            "voltage",
+            "--profile",
+            "json",
+            "paymnts"
+        ]));
         assert!(!json_errors_requested(["voltage", "paymnts"]));
         assert!(!json_errors_requested(["voltage", "--", "--json"]));
         assert!(!json_errors_requested([

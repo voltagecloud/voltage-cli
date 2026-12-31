@@ -154,8 +154,23 @@ impl ErrorDetail {
     }
 }
 
+/// Additional knowledge at the failure site that the exit class alone cannot convey.
+#[derive(Debug)]
+pub(crate) enum Recovery {
+    Automatic,
+    CheckCredential,
+    CheckScope,
+    CheckTokenSource,
+    QuoteHelp,
+    ListOrganizations,
+    ListEnvironments(Uuid),
+    ListWallets(Uuid),
+    ListWebhooks(Uuid),
+}
+
 #[derive(Debug)]
 pub struct Error {
+    pub(crate) recovery: Recovery,
     pub kind: ErrorKind,
     pub message: String,
     /// The next step to take, naming the command when there is one.
@@ -303,6 +318,7 @@ impl Error {
 
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
+            recovery: Recovery::Automatic,
             kind,
             message: message.into(),
             hint: None,
@@ -335,6 +351,11 @@ impl Error {
 
     pub fn interrupted(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Interrupted, message)
+    }
+
+    pub(crate) fn with_recovery(mut self, recovery: Recovery) -> Self {
+        self.recovery = recovery;
+        self
     }
 
     pub fn with_hint(mut self, hint: impl Into<Cow<'static, str>>) -> Self {
