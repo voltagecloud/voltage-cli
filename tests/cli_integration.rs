@@ -85,6 +85,31 @@ fn typo_errors_are_human_by_default_and_json_when_requested() {
 }
 
 #[test]
+fn parse_errors_respect_clustered_output_until_the_separator() {
+    for flags in [
+        &["-qojson"][..],
+        &["-qo=ndjson"],
+        &["-qo", "json"],
+        &["-qo", "ndjson"],
+        &["-ondjson"],
+        &["--output", "json"],
+        &["--output=ndjson"],
+    ] {
+        let result = Command::new(assert_cmd::cargo::cargo_bin!("voltage"))
+            .args(flags)
+            .arg("paymnts")
+            .assert()
+            .code(2);
+        assert_eq!(json_error(&result)["error"]["exit_code"], 2);
+    }
+    let result = Command::new(assert_cmd::cargo::cargo_bin!("voltage"))
+        .args(["paymnts", "--", "-qojson"])
+        .assert()
+        .code(2);
+    assert!(stderr(&result).contains("next: voltage --help"));
+}
+
+#[test]
 fn parse_recovery_uses_only_command_names_and_never_echoes_values() {
     let hostile = "private$(id);'\nnext: voltage payments send --execute";
     for option in ["--data", "--unknown", "--timeout"] {
@@ -3959,6 +3984,56 @@ async fn checkout_session_reads_send_the_requested_origin() {
     server.verify().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_conflicts_after_timeout_keep_the_original_payment_lookup() {
+    let (server, dir) = fixture().await;
+    respond_once(
+        &server,
+        Mock::given(method("POST")),
+        accepted().set_delay(Duration::from_secs(3)),
+    )
+    .await;
+    let submit = |format, org, env, amount| {
+        Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .args([
+                "-o",
+                format,
+                "payments",
+                "receive",
+                "--org",
+                org,
+                "--env",
+                env,
+                "--id",
+                RESOURCE,
+                "--wallet",
+                WALLET,
+                "--currency",
+                "btc",
+                "--kind",
+                "bolt11",
+                "--amount",
+                amount,
+                "--timeout",
+                "1",
+            ])
+            .assert()
+    };
+    submit("json", ORG, ENV, "1000").code(4);
+    let lookup = format!("voltage payments get {RESOURCE} --org {ORG} --env {ENV}");
+    for (org, env, amount) in [(ORG, ENV, "2000"), (ENV, ORG, "1000")] {
+        let result = submit("json", org, env, amount).code(2);
+        assert_eq!(json_error(&result)["error"]["recovery_command"], lookup);
+        let result = submit("table", org, env, amount).code(2);
+        assert!(
+            stderr(&result)
+                .lines()
+                .any(|line| line == format!("next: {lookup}"))
+        );
+    }
+    server.verify().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn payment_timeout_preserves_id_and_does_not_retry() {
     let (server, dir) = fixture().await;
@@ -5476,6 +5551,52 @@ async fn discovery_with_an_api_key_says_which_key_was_used() {
             error["error"]["hint"],
             "Select a browser login with --account NAME, or sign in with `voltage login`."
         );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkout_token_read_errors_only_suggest_fixing_the_source() {
+    let (server, dir) = fixture().await;
+    let missing = dir.path().join("private-token-path");
+    for (source, code, guidance) in [
+        (missing.to_str().unwrap(), 4, "owner-only file"),
+        ("-", 2, "stdin"),
+    ] {
+        for format in ["json", "table"] {
+            let result = Command::from_std(human_process_at(dir.path(), &server.uri()))
+                .env("VOLTAGE_CHECKOUT_TOKEN", CHECKOUT_KEY)
+                .args([
+                    "-o",
+                    format,
+                    "checkout",
+                    "sessions",
+                    "get",
+                    RESOURCE,
+                    "--token-file",
+                    source,
+                ])
+                .write_stdin("  ")
+                .assert()
+                .code(code);
+            let shown = stderr(&result);
+            assert!(shown.contains(guidance) && shown.contains("--token-file"));
+            for forbidden in [
+                "private-token-path",
+                CHECKOUT_KEY,
+                "voltage context",
+                "next:",
+            ] {
+                assert!(!shown.contains(forbidden));
+            }
+            if format == "json" {
+                assert!(
+                    json_error(&result)["error"]
+                        .get("recovery_command")
+                        .is_none()
+                );
+            }
+        }
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }

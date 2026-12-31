@@ -1,6 +1,7 @@
 //! Failure categories, their documented exit codes, and the typed detail reported with them.
 
 use crate::{
+    api::ResourceLookup,
     config::Source,
     output::{redact, redact_text},
 };
@@ -159,6 +160,7 @@ impl ErrorDetail {
 pub(crate) enum Recovery {
     Automatic,
     VerifySubmission,
+    JournalLookup(Box<ResourceLookup>),
     CheckCredential,
     CheckScope,
     CheckTokenSource,

@@ -12,8 +12,8 @@ use crate::{
     balance,
     cli::{ApiInvocation, BodySource, GlobalFlags, Origin, Requested, SettleFlags},
     config::{
-        API_URL, EXECUTE_VARIABLE, Scope, Settings, Source, new_private, private_dir, read_private,
-        read_secret, shell_word,
+        API_URL, EXECUTE_VARIABLE, InputSource, Scope, Settings, Source, new_private, private_dir,
+        read_private, read_secret, shell_word,
     },
     dry_run, durable,
     error::{CredentialSources, ErrorDetail, ErrorKind, Recovery, ResponseLimit},
@@ -173,7 +173,15 @@ fn environment_key_hint(organization: Source) -> String {
 /// A checkout credential from `--token-file`, else from `variable`.
 async fn checkout_token(invocation: &ApiInvocation, variable: &str) -> Result<Secret> {
     if let Some(source) = &invocation.token_file {
-        return read_secret(source).await;
+        return read_secret(source).await.map_err(|error| {
+            let hint = match source {
+                InputSource::File(_) => "Check that --token-file names a readable, owner-only file containing a nonempty checkout token.",
+                InputSource::Stdin => "Supply a nonempty checkout token on stdin with --token-file -.",
+            };
+            Error::new(error.kind, "Could not read the checkout token")
+                .with_hint(hint)
+                .with_recovery(Recovery::CheckTokenSource)
+        });
     }
     std::env::var(variable)
         .ok()
@@ -1371,6 +1379,7 @@ const PAYMENT_FEE_LIMIT_NOTE: &str = "Network/provider fee limits exclude additi
 
 /// What the recovery journal remembers about a submission: never the body itself.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JournalRecord {
     resource_id: Uuid,
     operation: OperationId,
@@ -1462,10 +1471,29 @@ fn journal(
     let path = dir.join(format!("{id}.json"));
     if path.exists() {
         let previous: JournalRecord = serde_json::from_str(&read_private(&path)?)?;
+        if previous.resource_id != id
+            || hex::decode_to_slice(&previous.request_sha256, &mut [0; 32]).is_err()
+        {
+            return Err(Error::usage("Invalid recovery record for this resource ID"));
+        }
         if !previous.describes_same_request(&record) {
-            return Err(Error::usage(
+            let mut error = Error::usage(
                 "This resource ID was previously used for a different request; reconcile it before proceeding",
-            ));
+            );
+            if previous.operation.submits_payment()
+                && let (Some(org), [env]) = (
+                    previous.organization_id,
+                    previous.environment_ids.as_slice(),
+                )
+            {
+                error = error.with_recovery(Recovery::JournalLookup(Box::new(ResourceLookup {
+                    read: OperationId::GetPayment,
+                    id: previous.resource_id,
+                    org,
+                    env: Some(*env),
+                })));
+            }
+            return Err(error);
         }
         return Ok(());
     }
@@ -1518,11 +1546,24 @@ struct SubmittedWrite {
     environment_ids: Vec<Uuid>,
 }
 
-struct ResourceLookup {
+#[derive(Debug)]
+pub(crate) struct ResourceLookup {
     read: OperationId,
     id: Uuid,
     org: Uuid,
     env: Option<Uuid>,
+}
+
+impl ResourceLookup {
+    /// Use registry names and UUIDs only. Do not copy account names or URLs.
+    pub(crate) fn command(&self) -> String {
+        let path = operation(self.read).command.join(" ");
+        let mut command = format!("voltage {path} {} --org {}", self.id, self.org);
+        if let Some(env) = self.env {
+            command.push_str(&format!(" --env {env}"));
+        }
+        command
+    }
 }
 
 impl SubmissionState {
@@ -1553,15 +1594,8 @@ impl SubmissionState {
         let _ = self.lookup.set(ResourceLookup { read, id, org, env });
     }
 
-    /// Use registry names and UUIDs only. Do not copy account names or URLs.
     pub(crate) fn lookup_command(&self) -> Option<String> {
-        let target = self.lookup.get()?;
-        let path = operation(target.read).command.join(" ");
-        let mut command = format!("voltage {path} {} --org {}", target.id, target.org);
-        if let Some(env) = target.env {
-            command.push_str(&format!(" --env {env}"));
-        }
-        Some(command)
+        self.lookup.get().map(ResourceLookup::command)
     }
 
     /// A command sends at most one mutation, so the first record is the only one.
@@ -2699,6 +2733,22 @@ mod tests {
                 .unwrap()
                 .contains(WALLET)
         );
+        let path = dir.path().join(JOURNAL_DIR).join(format!("{id}.json"));
+        for (field, value) in [
+            ("resource_id", json!(WALLET)),
+            ("request_sha256", json!("bad")),
+        ] {
+            let mut damaged = serde_json::to_value(&record).unwrap();
+            damaged[field] = value;
+            std::fs::write(&path, damaged.to_string()).unwrap();
+            let error =
+                journal(&settings.dir, create_payment, &scope(), &body, id, terminal).unwrap_err();
+            assert_eq!(
+                error.message,
+                "Invalid recovery record for this resource ID"
+            );
+            assert!(matches!(error.recovery, Recovery::Automatic));
+        }
     }
 
     #[test]

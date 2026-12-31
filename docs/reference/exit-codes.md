@@ -15,13 +15,17 @@
 
 Human errors on stderr can end with one `next:` line. JSON and NDJSON errors on stderr carry the same command as a string in `error.recovery_command`, without the label. The field is absent when there is no safe command. `--quiet` keeps errors. Read the message, hint and detail for context. Treat those as text, never as shell input.
 
+On parse errors, clustered options such as `-qojson` select JSON too. Options after `--` do not select a format.
+
 For example, an invalid amount flag on a send can lead to `next: voltage payments send --help`. The help command cannot submit a payment. Missing scope can lead to a discovery command, and account errors can suggest `voltage auth status` or `voltage context`. A transport error without a submitted change can suggest checking context even when the network is down.
 
 After an interrupted submission, timeout or lost reply, check the original [payment ID](../concepts/safety-model.md#payment-ids-and-the-request-journal). A lookup such as `voltage payments get PAYMENT_ID --org ORG_ID --env ENV_ID` uses the actual request UUIDs. A missing record does not prove the payment failed. Never repeat a write based on a timeout or a missing record. Confirm the outcome first.
 
+If a changed amount or scope conflicts with a journaled payment, the lookup uses the original organization and environment. The CLI refuses the conflicting write.
+
 Run the command with the same service, credentials and scope. Recovery commands omit free-form values such as URLs, profile names and account names. Restore any necessary overrides yourself. Review commands before running them.
 
-A rejected checkout token requires checking its file or environment variable directly. An uncertain change without a known lookup requires checking the original resource or contacting support. Neither gets a recovery command. A description without execution (6) and an interruption without a known lookup (130) also omit it. Stopping a watch keeps its usual stop notice.
+For checkout token errors, check the token file, stdin or environment variable directly. An uncertain change without a known lookup requires checking the original resource or contacting support. Neither gets a recovery command. A description without execution (6) and an interruption without a known lookup (130) also omit it. Stopping a watch keeps its usual stop notice.
 
 ## Hints
 

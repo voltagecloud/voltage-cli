@@ -6,6 +6,10 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 Version 0.3.0 will release these changes. Its date is set when it ships.
 
+### Error recovery
+
+- Payment conflicts point to the original payment and scope. Checkout token read errors explain how to fix the input. Parse errors honor clustered output flags such as `-qojson`.
+
 ### Hold invoices
 
 - `payments settle --help` now shows only the supported `--preimage-file` input and removes the incorrect advice to supply a JSON body.

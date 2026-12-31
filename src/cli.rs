@@ -890,12 +890,19 @@ where
     for arg in args.into_iter().skip(1) {
         match arg.as_ref().to_str() {
             Some("--") => break,
-            Some(
-                "--json" | "--output=json" | "--output=ndjson" | "-ojson" | "-ondjson" | "-o=json"
-                | "-o=ndjson",
-            ) => return true,
+            Some("--json" | "--output=json" | "--output=ndjson") => return true,
             Some("json" | "ndjson") if output_value => return true,
-            arg => output_value = matches!(arg, Some("--output" | "-o")),
+            Some("--output") => output_value = true,
+            arg => {
+                // Quiet is the only short switch that can precede -o in a cluster.
+                let value = arg
+                    .and_then(|s| s.strip_prefix('-'))
+                    .and_then(|s| s.trim_start_matches('q').strip_prefix('o'));
+                if matches!(value, Some("json" | "ndjson" | "=json" | "=ndjson")) {
+                    return true;
+                }
+                output_value = value == Some("");
+            }
         }
     }
     false
