@@ -9811,3 +9811,95 @@ async fn server_page_hint_fetches_all_pages_with_the_same_filters() {
     assert!(full.get("truncated").is_none());
     server.verify().await;
 }
+
+#[tokio::test]
+async fn asset_budget_preserves_the_wrapper_and_all_rows_on_request() {
+    let (server, dir) = fixture().await;
+    let assets = (0..101).map(|i| format!("asset-{i}")).collect::<Vec<_>>();
+    let exact = json!({"assets": &assets[..100], "network":"testnet"});
+    let full = json!({"assets": assets, "network":"testnet"});
+    route("GET", format!("/organizations/{ORG}/assets"))
+        .respond_with(in_order(vec![
+            ok(exact.clone()),
+            ok(full.clone()),
+            ok(full.clone()),
+            ok(full.clone()),
+            ok(full.clone()),
+        ]))
+        .mount(&server)
+        .await;
+    let run = |format: &str, extra: &[&str]| {
+        Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .args(["assets", "list", "--org", ORG, "--output", format])
+            .args(extra)
+            .assert()
+            .success()
+    };
+    let boundary = json_stdout(&run("json", &[]));
+    assert_eq!(boundary["data"], exact);
+    assert!(boundary.get("truncated").is_none());
+    for format in ["json", "ndjson"] {
+        let shown = json_stdout(&run(format, &[]));
+        assert_eq!(shown["data"], exact);
+        assert_eq!(shown["truncated"], true);
+        assert_eq!(shown["continuation"], "--full-output");
+    }
+    let table = stdout(&run("table", &[]));
+    assert!(table.contains("Output truncated. Add --full-output"));
+    assert!(!table.contains("asset-100"));
+    let all = json_stdout(&run("json", &["--all"]));
+    assert_eq!(all["data"], full);
+    assert!(all.get("truncated").is_none());
+}
+
+#[tokio::test]
+async fn offset_budget_warns_without_server_metadata_and_all_continues() {
+    let (server, dir) = fixture().await;
+    let first = json!({"items":[{"id":RESOURCE}]});
+    route("GET", payments_path())
+        .and(query_param("limit", "1"))
+        .respond_with(in_order(vec![
+            ok(first.clone()),
+            ok(first.clone()),
+            ok(first.clone()),
+            ok(first),
+            ok(json!({"items":[{"id":WALLET}],"has_more":false})),
+        ]))
+        .expect(5)
+        .mount(&server)
+        .await;
+    let run = |format: &str, extra: &[&str]| {
+        Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .args([
+                "payments",
+                "list",
+                "--org",
+                ORG,
+                "--env",
+                ENV,
+                "--pagination",
+                "offset",
+                "--limit",
+                "1",
+                "--output",
+                format,
+            ])
+            .args(extra)
+            .assert()
+            .success()
+    };
+    for format in ["json", "ndjson"] {
+        let shown = json_stdout(&run(format, &[]));
+        assert_eq!(shown["truncated"], true);
+        assert_eq!(shown["continuation"], "--all");
+    }
+    assert!(stdout(&run("table", &[])).contains("Output truncated. Add --all"));
+    let all = json_stdout(&run("json", &["--all"]));
+    assert_eq!(all["data"]["pages"][1]["data"]["items"][0]["id"], WALLET);
+    assert!(
+        server.received_requests().await.unwrap()[4]
+            .url
+            .query_pairs()
+            .any(|(k, v)| k == "offset" && v == "1")
+    );
+}

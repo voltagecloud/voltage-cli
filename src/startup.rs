@@ -18,6 +18,7 @@ use crate::{
     pick,
     preimage::{self, Preimage},
     price::{PRICE_URL, PriceService},
+    registry::OperationId,
     style::ColorChoice,
     wallet_currency, wallet_shortlist,
 };
@@ -196,7 +197,9 @@ fn read_budget(command: &Command, global: &GlobalFlags) -> Budget {
                 && api.wait.is_none()
                 && !api.presents_invoice() =>
         {
-            if api.operation.has_parameter("limit") && !api.all_orgs {
+            if api.operation.id == OperationId::GetAllOrganizationSupportedAssets {
+                Budget::Assets
+            } else if api.operation.has_parameter("limit") && !api.all_orgs {
                 Budget::Page
             } else {
                 Budget::Read

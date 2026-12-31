@@ -9,7 +9,7 @@ A repeatable read prints at most **100 rows and 65,536 bytes** by default, inclu
 A preview still exits successfully. Tables say `Output truncated` even with `--quiet`. JSON and NDJSON add top-level `"truncated":true` and a `continuation` string. Check it before processing `data`.
 
 - `--full-output` means the CLI omitted part of this response. Add that flag to the same read with the same scope, filters and starting cursor or offset. A server cursor would skip omitted rows, so a shortened page leaves it out. Use JSON for every field. The read runs again and the underlying data can change.
-- `--all` means the page fit but the server indicated more results. Add that flag to the same list command to include this page and follow pagination. On lists without pagination it prints the entire list in its usual shape.
+- `--all` means the page fit but another page may exist. An offset page without a total or end marker can trigger this hint even when the next page is empty. Add that flag to the same list command to include this page and follow pagination. On lists without pagination it prints the entire list in its usual shape.
 
 `--full-output` removes the local limit and leaves server pagination intact. Check the returned page metadata when paging manually. Neither flag changes redaction. The budget limits stdout, not network traffic or memory.
 

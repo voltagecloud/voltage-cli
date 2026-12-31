@@ -226,7 +226,7 @@ impl Envelope {
 /// Destination and rendering for result envelopes.
 pub struct Output {
     format: OutputFormat,
-    budget: Budget,
+    pub(crate) budget: Budget,
     show_secrets: bool,
     file: Option<File>,
     color: ColorChoice,

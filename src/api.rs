@@ -18,7 +18,7 @@ use crate::{
     dry_run, durable,
     error::{CredentialSources, ErrorDetail, ErrorKind, ResponseLimit},
     input::{PaginationMode, Request, check_settlement},
-    output::{Envelope, LiveScreen, NextStep, Outcome, Output},
+    output::{Budget, Envelope, LiveScreen, NextStep, Outcome, Output},
     payment::{Currency, PaymentDirection, PaymentView, ReceiveKind, WaitProgress, WaitTarget},
     preimage::Preimage,
     price::{PRICE_URL, PriceService, UsdPerBtc},
@@ -989,6 +989,9 @@ impl Call<'_> {
                 if operation.id == OperationId::GetWallet && self.out.on_terminal() {
                     self.lead_with_balance(&response.body).await?;
                 }
+                if self.out.budget == Budget::Page && !may_continue(&response.body, &self.request) {
+                    self.out.budget = Budget::Read;
+                }
                 let empty = watch::items(&response.body).is_empty();
                 self.write_pages(response, Outcome::Retrieved, follow)
                     .await?;
@@ -1926,6 +1929,12 @@ struct PageView {
     limit: Option<u64>,
 }
 
+// A pagination error (e.g. has_more without a cursor) does not prove completion.
+// Keep the successful first page and leave the error to an explicit --all.
+fn may_continue(body: &Value, request: &Request) -> bool {
+    !matches!(next_page(body, request), Ok(None))
+}
+
 /// The query change that fetches the next page, or `None` at the end.
 fn next_page(body: &Value, request: &Request) -> Result<Option<(String, String)>> {
     let page = PageView::deserialize(body).unwrap_or_default();
@@ -2320,6 +2329,25 @@ mod tests {
         assert_eq!(retry_after(&headers), Some(MAX_RETRY_HINT));
         headers.insert("retry-after", HeaderValue::from_static("10"));
         assert_eq!(retry_after(&headers), Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn page_hints_respect_explicit_end_and_offset_totals() {
+        let request = list_request(&["payments", "list"]);
+        for page in [
+            json!({"items":[1], "next_cursor":"abc"}),
+            json!({"items":[1], "offset":2, "total":4}),
+            json!({"items":[1], "has_more":true}),
+        ] {
+            assert!(may_continue(&page, &request));
+        }
+        for page in [
+            json!({"items":[1], "next_cursor":"stale", "has_more":false}),
+            json!({"items":[1], "offset":2, "total":3}),
+            json!({"items":[], "next_cursor":""}),
+        ] {
+            assert!(!may_continue(&page, &request));
+        }
     }
 
     #[test]

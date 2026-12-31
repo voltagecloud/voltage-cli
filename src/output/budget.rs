@@ -13,6 +13,7 @@ pub enum Budget {
     Unlimited,
     Read,
     Page,
+    Assets,
     Profiles,
 }
 
@@ -83,7 +84,7 @@ impl Budget {
             .bytes(table);
         }
         let mut count = self.count(&result.data);
-        let mut notice = (self == Self::Page && more_pages(&result.data, count)).then_some(MORE);
+        let mut notice = (self == Self::Page).then_some(MORE);
         if count > ROWS {
             count = ROWS;
             self.shorten(result, count);
@@ -113,6 +114,12 @@ impl Budget {
         if self == Self::Profiles {
             return data.as_object().map_or(0, |map| map.len());
         }
+        if self == Self::Assets {
+            return data
+                .get("assets")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+        }
         human::list_items(data).map_or(0, <[_]>::len)
     }
 
@@ -127,6 +134,10 @@ impl Budget {
                     keep
                 });
             }
+        } else if self == Self::Assets {
+            if let Some(items) = data.get_mut("assets").and_then(Value::as_array_mut) {
+                items.truncate(count);
+            }
         } else if let Some(items) = data.as_array_mut() {
             items.truncate(count);
         } else if let Some(map) = data.as_object_mut() {
@@ -140,26 +151,6 @@ impl Budget {
             }
         }
     }
-}
-
-fn more_pages(data: &Value, count: usize) -> bool {
-    if let Some(more) = data.get("has_more").and_then(Value::as_bool) {
-        return more;
-    }
-    if data
-        .get("next_cursor")
-        .and_then(Value::as_str)
-        .is_some_and(|cursor| !cursor.is_empty())
-    {
-        return true;
-    }
-    let offset = data
-        .get("offset")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    data.get("total")
-        .and_then(Value::as_u64)
-        .is_some_and(|total| total > offset.saturating_add(count as u64))
 }
 
 fn retain_ids(result: &mut Envelope) {
@@ -233,25 +224,5 @@ mod tests {
         let bounded = preview(Budget::Profiles, data);
         assert_eq!(bounded["data"].as_object().unwrap().len(), ROWS);
         assert_eq!(bounded["truncated"], true);
-    }
-
-    #[test]
-    fn page_hints_respect_explicit_end_and_offset_totals() {
-        for page in [
-            json!({"items":[1], "next_cursor":"abc"}),
-            json!({"items":[1], "offset":2, "total":4}),
-            json!({"items":[1], "has_more":true}),
-        ] {
-            let shown = preview(Budget::Page, page.clone());
-            assert_eq!(shown["data"], page);
-            assert_eq!(shown["continuation"], "--all");
-        }
-        for page in [
-            json!({"items":[1], "next_cursor":"stale", "has_more":false}),
-            json!({"items":[1], "offset":2, "total":3}),
-            json!({"items":[], "next_cursor":""}),
-        ] {
-            assert!(preview(Budget::Page, page).get("truncated").is_none());
-        }
     }
 }
