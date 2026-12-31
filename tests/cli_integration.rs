@@ -9803,6 +9803,7 @@ async fn server_page_hint_fetches_all_pages_with_the_same_filters() {
     };
     let first = json_stdout(&run(&[]));
     assert_eq!(first["data"]["next_cursor"], "next");
+    assert_eq!(json_stdout(&run(&["--output", "ndjson"])), first);
     assert_eq!(first["truncated"], true);
     assert_eq!(first["continuation"], "--all");
     assert!(stdout(&run(&["--output", "table"])).contains("Output truncated. Add --all"));
@@ -9902,4 +9903,90 @@ async fn offset_budget_warns_without_server_metadata_and_all_continues() {
             .query_pairs()
             .any(|(k, v)| k == "offset" && v == "1")
     );
+}
+
+#[tokio::test]
+async fn payment_history_budget_counts_events_inside_the_wrapper() {
+    for (size, full) in [(100, false), (101, false), (101, true)] {
+        let (server, dir) = fixture().await;
+        let events = (0..size)
+            .map(|i| json!({"type":format!("event-{i:03}")}))
+            .collect::<Vec<_>>();
+        route("GET", format!("{}/history", payment_path()))
+            .respond_with(ok(json!({"payment_id": RESOURCE, "events":events})))
+            .mount(&server)
+            .await;
+        let clipped = size > 100 && !full;
+        for format in ["table", "json", "ndjson"] {
+            let mut command = Command::from_std(human_process_at(dir.path(), &server.uri()));
+            command.args([
+                "payments", "history", RESOURCE, "--org", ORG, "--env", ENV, "--output", format,
+            ]);
+            if full {
+                command.arg("--full-output");
+            }
+            let result = command.assert().success();
+            if format == "table" {
+                let table = stdout(&result);
+                assert!(table.contains(RESOURCE) && table.contains("event-099"));
+                assert_eq!(table.contains("event-100"), full);
+                assert_eq!(
+                    table.contains("Output truncated. Add --full-output"),
+                    clipped
+                );
+            } else {
+                let shown = json_stdout(&result);
+                assert_eq!(shown["resource_id"], RESOURCE);
+                let count = if clipped { 100 } else { size };
+                assert_eq!(
+                    shown["data"],
+                    json!({"payment_id":RESOURCE,"events":&events[..count]})
+                );
+                assert_eq!(shown.get("truncated"), clipped.then_some(&json!(true)));
+                assert_eq!(
+                    shown.get("continuation"),
+                    clipped.then_some(&json!("--full-output"))
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_continuation_preserves_the_successful_page() {
+    for metadata in [
+        json!({"has_more":true}),
+        json!({"has_more":true,"next_cursor":null}),
+        json!({"has_more":true,"next_cursor":""}),
+        json!({"has_more":true,"next_cursor":"   "}),
+        json!({"has_more":true,"next_cursor":42}),
+        json!({"offset":u64::MAX}),
+    ] {
+        let (server, dir) = fixture().await;
+        let mut page = metadata;
+        page["items"] = json!([{"id":RESOURCE}]);
+        route("GET", payments_path())
+            .respond_with(ok(page.clone()))
+            .mount(&server)
+            .await;
+        for format in ["table", "json", "ndjson"] {
+            let result = Command::from_std(human_process_at(dir.path(), &server.uri()))
+                .args([
+                    "payments", "list", "--org", ORG, "--env", ENV, "--output", format,
+                ])
+                .assert()
+                .success();
+            let output = stdout(&result);
+            assert!(!output.contains("--all"));
+            if format == "table" {
+                assert!(output.contains(RESOURCE));
+                assert!(output.contains("Page incomplete. Continuation unavailable."));
+            } else {
+                let shown = json_stdout(&result);
+                assert_eq!(shown["data"], page);
+                assert_eq!(shown["truncated"], true);
+                assert_eq!(shown["continuation"], "unavailable");
+            }
+        }
+    }
 }

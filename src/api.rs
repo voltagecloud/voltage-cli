@@ -989,8 +989,8 @@ impl Call<'_> {
                 if operation.id == OperationId::GetWallet && self.out.on_terminal() {
                     self.lead_with_balance(&response.body).await;
                 }
-                if self.out.budget == Budget::Page && !may_continue(&response.body, &self.request) {
-                    self.out.budget = Budget::Read;
+                if self.out.budget == Budget::Page {
+                    self.out.budget = page_budget(&response.body, &self.request);
                 }
                 let empty = watch::items(&response.body).is_empty();
                 self.write_pages(response, Outcome::Retrieved, follow)
@@ -1929,22 +1929,29 @@ struct PageView {
     limit: Option<u64>,
 }
 
-// A pagination error (e.g. has_more without a cursor) does not prove completion.
-// Keep the successful first page and leave the error to an explicit --all.
-fn may_continue(body: &Value, request: &Request) -> bool {
-    !matches!(next_page(body, request), Ok(None))
+// A failed calculation leaves a usable first page but no safe --all hint.
+fn page_budget(body: &Value, request: &Request) -> Budget {
+    match next_page(body, request) {
+        Ok(Some(_)) => Budget::Page,
+        Ok(None) => Budget::Read,
+        Err(_) => Budget::Incomplete,
+    }
 }
 
 /// The query change that fetches the next page, or `None` at the end.
 fn next_page(body: &Value, request: &Request) -> Result<Option<(String, String)>> {
-    let page = PageView::deserialize(body).unwrap_or_default();
+    if !body.is_object() {
+        return Ok(None);
+    }
+    let page =
+        PageView::deserialize(body).map_err(|_| Error::transport("Invalid pagination metadata"))?;
     if request.pagination_mode() == PaginationMode::Cursor
         && (page.has_more.is_some() || page.next_cursor.is_some())
     {
         if page.has_more == Some(false) {
             return Ok(None);
         }
-        if let Some(cursor) = page.next_cursor.filter(|cursor| !cursor.is_empty()) {
+        if let Some(cursor) = page.next_cursor.filter(|cursor| !cursor.trim().is_empty()) {
             return Ok(Some(("cursor".into(), cursor)));
         }
         if page.has_more == Some(true) {
@@ -2337,16 +2344,15 @@ mod tests {
         for page in [
             json!({"items":[1], "next_cursor":"abc"}),
             json!({"items":[1], "offset":2, "total":4}),
-            json!({"items":[1], "has_more":true}),
         ] {
-            assert!(may_continue(&page, &request));
+            assert!(page_budget(&page, &request) == Budget::Page);
         }
         for page in [
             json!({"items":[1], "next_cursor":"stale", "has_more":false}),
             json!({"items":[1], "offset":2, "total":3}),
             json!({"items":[], "next_cursor":""}),
         ] {
-            assert!(!may_continue(&page, &request));
+            assert!(page_budget(&page, &request) == Budget::Read);
         }
     }
 
@@ -2357,6 +2363,13 @@ mod tests {
             next_page(&json!({"has_more":false}), &request)
                 .unwrap()
                 .is_none()
+        );
+        assert!(next_page(&json!([]), &request).unwrap().is_none());
+        assert_eq!(
+            next_page(&json!({"has_more":true,"next_cursor":42}), &request)
+                .unwrap_err()
+                .message,
+            "Invalid pagination metadata"
         );
         assert!(next_page(&json!({"has_more":true}), &request).is_err());
         assert_eq!(

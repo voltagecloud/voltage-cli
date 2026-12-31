@@ -198,7 +198,9 @@ fn read_budget(command: &Command, global: &GlobalFlags) -> Budget {
                 && !api.presents_invoice() =>
         {
             if api.operation.id == OperationId::GetAllOrganizationSupportedAssets {
-                Budget::Assets
+                Budget::Collection("assets")
+            } else if api.operation.id == OperationId::GetPaymentHistory {
+                Budget::Collection("events")
             } else if api.operation.has_parameter("limit") && !api.all_orgs {
                 Budget::Page
             } else {

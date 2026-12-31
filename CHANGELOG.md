@@ -8,6 +8,8 @@ Version 0.3.0 will release these changes. Its date is set when it ships.
 
 ### Output
 
+- Payment history previews count events. Incomplete pages with invalid pagination report that continuation is unavailable.
+
 - Read previews now show up to 100 rows and 64 KiB. Tables and machine envelopes flag omissions. Use `--full-output` for the complete response or `--all` for the entire list, including lists without pagination.
 
 ### Hold invoices

@@ -13,7 +13,8 @@ pub enum Budget {
     Unlimited,
     Read,
     Page,
-    Assets,
+    Incomplete,
+    Collection(&'static str),
     Profiles,
 }
 
@@ -29,11 +30,17 @@ enum Continuation {
     All,
     #[serde(rename = "--full-output")]
     FullOutput,
+    #[serde(rename = "unavailable")]
+    Unavailable,
 }
 
 const CLIPPED: Notice = Notice {
     truncated: true,
     continuation: Continuation::FullOutput,
+};
+const INCOMPLETE: Notice = Notice {
+    truncated: true,
+    continuation: Continuation::Unavailable,
 };
 const MORE: Notice = Notice {
     truncated: true,
@@ -57,13 +64,18 @@ impl Preview<'_> {
             }
             human::render(&mut bytes, self.result, view)?;
             if let Some(notice) = self.notice {
-                let hint = match notice.continuation {
-                    Continuation::All => "--all to the same read for all pages",
+                let message = match notice.continuation {
+                    Continuation::Unavailable => {
+                        "Output truncated. Page incomplete. Continuation unavailable."
+                    }
+                    Continuation::All => {
+                        "Output truncated. Add --all to the same read for all pages."
+                    }
                     Continuation::FullOutput => {
-                        "--full-output to the same read for the complete response"
+                        "Output truncated. Add --full-output to the same read for the complete response."
                     }
                 };
-                writeln!(bytes, "Output truncated. Add {hint}.")?;
+                writeln!(bytes, "{message}")?;
             }
         } else {
             serde_json::to_writer(&mut bytes, self)?;
@@ -88,11 +100,20 @@ impl Budget {
             .bytes(table, &headline);
         }
         let mut count = self.count(&result.data);
-        let mut notice = (self == Self::Page).then_some(MORE);
+        let mut notice = match self {
+            Self::Page => Some(MORE),
+            Self::Incomplete => Some(INCOMPLETE),
+            _ => None,
+        };
+        let clipped = if self == Self::Incomplete {
+            INCOMPLETE
+        } else {
+            CLIPPED
+        };
         if count > ROWS {
             count = ROWS;
             self.shorten(result, count);
-            notice = Some(CLIPPED);
+            notice = Some(clipped);
         }
         loop {
             let bytes = Preview { result, notice }.bytes(table, &headline)?;
@@ -105,13 +126,13 @@ impl Budget {
                 retain_ids(result);
                 return Preview {
                     result,
-                    notice: Some(CLIPPED),
+                    notice: Some(clipped),
                 }
                 .bytes(table, &headline);
             }
             count /= 2;
             self.shorten(result, count);
-            notice = Some(CLIPPED);
+            notice = Some(clipped);
         }
     }
 
@@ -119,11 +140,8 @@ impl Budget {
         if self == Self::Profiles {
             return data.as_object().map_or(0, |map| map.len());
         }
-        if self == Self::Assets {
-            return data
-                .get("assets")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+        if let Self::Collection(key) = self {
+            return data.get(key).and_then(Value::as_array).map_or(0, Vec::len);
         }
         human::list_items(data).map_or(0, <[_]>::len)
     }
@@ -139,8 +157,8 @@ impl Budget {
                     keep
                 });
             }
-        } else if self == Self::Assets {
-            if let Some(items) = data.get_mut("assets").and_then(Value::as_array_mut) {
+        } else if let Self::Collection(key) = self {
+            if let Some(items) = data.get_mut(key).and_then(Value::as_array_mut) {
                 items.truncate(count);
             }
         } else if let Some(items) = data.as_array_mut() {
@@ -189,6 +207,15 @@ mod tests {
         let bytes = budget.render(&mut result, None, Vec::new()).unwrap();
         assert!(bytes.len() <= BYTES);
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn invalid_pagination_stays_unavailable_even_when_locally_clipped() {
+        for items in [vec!["short".to_owned(); 101], vec!["x".repeat(BYTES)]] {
+            let shown = preview(Budget::Incomplete, json!({"items":items}));
+            assert_eq!(shown["continuation"], "unavailable");
+            assert_eq!(shown["truncated"], true);
+        }
     }
 
     #[test]
