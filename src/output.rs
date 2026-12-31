@@ -4,6 +4,8 @@
 //! Diagnostics go to stderr so scripts can parse stdout.
 
 mod human;
+mod preview;
+pub(crate) use preview::Page;
 
 pub use human::{epoch_seconds, readable_amount, relative_time};
 
@@ -222,6 +224,7 @@ impl Envelope {
 
 /// Destination and rendering for result envelopes.
 pub struct Output {
+    headline: Vec<u8>,
     format: OutputFormat,
     show_secrets: bool,
     file: Option<File>,
@@ -258,6 +261,7 @@ impl Output {
     ) -> Result<Self> {
         let file = output_file.map(reserve_output_file).transpose()?;
         Ok(Self {
+            headline: Vec::new(),
             format,
             show_secrets,
             file,
@@ -376,6 +380,21 @@ impl Output {
         if !self.show_secrets {
             redact(&mut envelope.data, secrets);
         }
+        self.emit(&envelope, self.render(&envelope)?)
+    }
+
+    fn emit(&self, envelope: &Envelope, bytes: Vec<u8>) -> Result<()> {
+        if self.format.is_machine_readable() {
+            return write_stdout(&bytes);
+        }
+        write_stdout_styled(&bytes, self.color)?;
+        if let Some(next) = &envelope.next {
+            self.suggest(next);
+        }
+        Ok(())
+    }
+
+    fn render(&self, envelope: &Envelope) -> Result<Vec<u8>> {
         if self.format == OutputFormat::Table {
             // Styled as for a terminal; the stream strips styles when color is off there.
             let view = human::View {
@@ -386,17 +405,20 @@ impl Output {
                 depth: Depth::detect(|name| std::env::var(name).ok()),
                 ..human::View::plain()
             };
-            let mut buf = Vec::new();
-            human::render(&mut buf, &envelope, view)?;
-            write_stdout_styled(&buf, self.color)?;
-            if let Some(next) = &envelope.next {
-                self.suggest(next);
-            }
-            return Ok(());
+            let mut buf = self.headline.clone();
+            human::render(&mut buf, envelope, view)?;
+            return Ok(buf);
         }
-        let mut bytes = serde_json::to_vec(&envelope)?;
+        let mut bytes = serde_json::to_vec(envelope)?;
         bytes.push(b'\n');
-        write_stdout(&bytes)
+        Ok(bytes)
+    }
+
+    pub(crate) fn headline(&mut self, lines: &[Line]) {
+        for line in lines {
+            self.headline.extend_from_slice(line.as_str().as_bytes());
+            self.headline.push(b'\n');
+        }
     }
 }
 

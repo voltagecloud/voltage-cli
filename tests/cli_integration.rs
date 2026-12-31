@@ -9930,3 +9930,235 @@ async fn hold_preimage_files_are_refused_where_private_files_cannot_be_guarantee
     assert!(!path.exists());
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_rejects_invalid_pagination_before_requesting_another_page() {
+    for (list, cursor, metadata) in [
+        ("bills", None, json!({})),
+        ("wallets", None, json!({"limit":1})),
+        ("wallets", None, json!({"has_more":null,"next_cursor":null})),
+        ("bills", None, json!({"has_more":true,"next_cursor":42})),
+        ("wallets", None, json!({"next_cursor":"  "})),
+        (
+            "bills",
+            Some("same"),
+            json!({"has_more":true,"next_cursor":"same"}),
+        ),
+    ] {
+        let (server, dir) = fixture().await;
+        let mut body = metadata;
+        body["items"] = json!([{"id":RESOURCE,"description":"é".repeat(40_000)}]);
+        Mock::given(method("GET"))
+            .respond_with(ok(body))
+            .mount(&server)
+            .await;
+        let mut args = vec![list, "list", "--org", ORG, "--limit", "1"];
+        if let Some(cursor) = cursor {
+            args.extend(["--cursor", cursor]);
+        }
+        for full in [false, true] {
+            let mut cmd = cli(dir.path(), &server);
+            cmd.args(&args);
+            if full {
+                cmd.arg("--full-output");
+            }
+            let page = json_stdout(&cmd.assert().success());
+            assert_eq!(page["data"]["items"][0]["id"], RESOURCE);
+            assert!(page["data"].get("next_cursor").is_none());
+            assert_eq!(page["truncated"], true);
+            assert_eq!(page["continuation"], "Continuation unavailable");
+            assert_eq!(page["data"]["items"][0]["description"].is_string(), full);
+        }
+        let failure = cli(dir.path(), &server)
+            .args(args)
+            .arg("--all")
+            .assert()
+            .failure();
+        let message = stderr(&failure).to_lowercase();
+        assert!(message.contains("pagination") || message.contains("cursor"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_cursor_only_pages_require_a_confirmed_end() {
+    for list in ["bills", "wallets"] {
+        for items in [json!([{"id": RESOURCE}]), json!([])] {
+            for mut body in [
+                json!({}),
+                json!({"has_more":null}),
+                json!({"has_more":false}),
+            ] {
+                let confirmed = body["has_more"] == false;
+                body["items"] = items.clone();
+                if list == "wallets" {
+                    body["total_count"] = json!(3);
+                }
+                let (server, dir) = fixture().await;
+                Mock::given(method("GET"))
+                    .respond_with(ok(body))
+                    .mount(&server)
+                    .await;
+                let args = [list, "list", "--org", ORG, "--limit", "2"];
+                let preview = cli(dir.path(), &server).args(args).assert().success();
+                let page = json_stdout(&preview);
+                assert_eq!(page["data"]["items"], items);
+                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+                let all = cli(dir.path(), &server).args(args).arg("--all").assert();
+                if confirmed {
+                    assert!(page.get("continuation").is_none());
+                    assert!(page.get("truncated").is_none());
+                    all.success();
+                } else {
+                    assert_eq!(page["truncated"], true);
+                    assert_eq!(page["continuation"], "Continuation unavailable");
+                    assert!(page["data"].get("next_cursor").is_none());
+                    assert!(
+                        stderr(&all.failure()).contains("did not confirm the end of pagination")
+                    );
+                }
+                assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_keeps_array_shape_and_redaction_in_all_formats() {
+    let (server, dir) = fixture().await;
+    let rows = vec![json!({"id":"é","secret":"sensitive"}); 101];
+    Mock::given(method("GET"))
+        .respond_with(ok(json!(rows)))
+        .mount(&server)
+        .await;
+    for format in [None, Some("json"), Some("ndjson"), Some("table")] {
+        let mut cmd = Command::from_std(human_process_at(dir.path(), &server.uri()));
+        cmd.args([
+            "wallets", "list", "--org", ORG, "--quiet", "--color", "always",
+        ]);
+        if let Some(format) = format {
+            cmd.args(["--output", format]);
+        }
+        let result = cmd.assert().success();
+        let bytes = &result.get_output().stdout;
+        assert!(bytes.len() <= 65_536);
+        let text = std::str::from_utf8(bytes).unwrap();
+        assert!(text.contains("--full-output"));
+        assert!(!text.contains("sensitive"));
+        if format == Some("table") {
+            assert!(text.contains("Output truncated"));
+            assert_eq!(text.matches('é').count(), 100);
+        } else {
+            let value = json_stdout(&result);
+            assert_eq!(value["truncated"], true);
+            assert_eq!(value["data"].as_array().unwrap().len(), 100);
+        }
+    }
+    for list in ["wallets", "webhooks"] {
+        let mut cmd = cli(dir.path(), &server);
+        cmd.args([list, "list", "--org", ORG, "--all"]);
+        if list == "webhooks" {
+            cmd.args(["--env", ENV]);
+        }
+        let value = json_stdout(&cmd.assert().success());
+        assert_eq!(value["data"].as_array().unwrap().len(), 101);
+        assert_eq!(value["data"][100]["secret"], "[REDACTED]");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_profiles_preserves_the_map_and_all_restores_every_name() {
+    let (server, dir) = fixture().await;
+    let mut settings = seeded_api_key(dir.path(), "stage", "stage-key");
+    for n in 0..101 {
+        settings.config.profiles.insert(
+            format!("name{n:03}"),
+            Profile {
+                organization_id: uuid(ORG),
+                environment_id: uuid(ENV),
+                account: "stage".into(),
+            },
+        );
+    }
+    settings.save().unwrap();
+    for all in [true, false] {
+        let mut cmd = cli(dir.path(), &server);
+        cmd.args(["profiles", "list"]);
+        if all {
+            cmd.arg("--all");
+        }
+        let value = json_stdout(&cmd.assert().success());
+        assert_eq!(
+            value["data"].as_object().unwrap().len(),
+            if all { 101 } else { 100 }
+        );
+        assert_eq!(value["data"]["name000"]["account"], "stage");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_does_not_clip_one_time_results() {
+    let (server, dir) = fixture().await;
+    let secret = "a".repeat(70_000);
+    respond_once(
+        &server,
+        Mock::given(method("POST")),
+        accepted().set_body_json(json!({"shared_secret":secret})),
+    )
+    .await;
+    let result = cli(dir.path(), &server)
+        .args([
+            "webhooks",
+            "keys",
+            "rotate",
+            RESOURCE,
+            "--org",
+            ORG,
+            "--env",
+            ENV,
+            "--show-secrets",
+        ])
+        .assert()
+        .success();
+    assert_eq!(json_stdout(&result)["data"]["shared_secret"], secret);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_bills_keeps_the_starting_cursor_and_filter_for_all() {
+    let (server, dir) = fixture().await;
+    let args = [
+        "bills", "list", "--org", ORG, "--cursor", "start", "--limit", "1",
+    ];
+    for (cursor, next) in [("start", Some("later")), ("later", None)] {
+        Mock::given(method("GET"))
+            .and(query_param("cursor", cursor))
+            .and(query_param("limit", "1"))
+            .and(query_param_is_missing("offset"))
+            .respond_with(ok(
+                json!({"items":[{"id":cursor}],"has_more":next.is_some(),"next_cursor":next}),
+            ))
+            .mount(&server)
+            .await;
+    }
+    let first = json_stdout(&cli(dir.path(), &server).args(args).assert().success());
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["data"]["next_cursor"], "later");
+    assert!(first["continuation"].as_str().unwrap().contains("--all"));
+    let table = Command::from_std(human_process_at(dir.path(), &server.uri()))
+        .args(args)
+        .args(["--quiet", "-o", "table"])
+        .assert()
+        .success();
+    assert!(stdout(&table).contains("Output truncated"));
+    assert!(stdout(&table).contains("--all"));
+    let all = json_stdout(
+        &cli(dir.path(), &server)
+            .args(args)
+            .arg("--all")
+            .assert()
+            .success(),
+    );
+    assert_eq!(all["data"]["pages"][1]["data"]["items"][0]["id"], "later");
+    assert!(all.get("truncated").is_none());
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+}

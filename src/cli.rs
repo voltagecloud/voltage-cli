@@ -98,6 +98,9 @@ pub struct GlobalFlags {
     /// Hide optional progress and notices, not errors, results, or recovery IDs
     #[arg(short = 'q', long, global = true, help_heading = "Output")]
     pub quiet: bool,
+    /// Show the complete read result or current page
+    #[arg(long, global = true, help_heading = "Output")]
+    pub full_output: bool,
     /// HTTP or wait deadline in seconds
     #[arg(long, global = true, value_name = "SECONDS", default_value = "60", value_parser = parse_timeout, help_heading = "Request")]
     pub timeout: Duration,
@@ -854,7 +857,10 @@ impl Invocation {
 
     fn from_matches(root: &ArgMatches) -> Result<Self> {
         let (path, leaf) = leaf(root);
-        let global = parse::<GlobalFlags>(leaf)?;
+        let mut global = parse::<GlobalFlags>(leaf)?;
+        if leaf.try_get_one::<bool>("all_at_once").ok().flatten() == Some(&true) {
+            global.full_output = true;
+        }
         let command = match LocalCommand::from_arg_matches(root) {
             Ok(local) => Command::Local(local),
             Err(_) if path == GENERATE_PREIMAGE => Command::GeneratePreimage(parse(leaf)?),
@@ -1267,7 +1273,7 @@ fn generate_preimage_command() -> ClapCommand {
 
 /// The command for one operation: its positional target, documented filters, and options.
 /// `--all` pages through a list that takes `--limit`. A list without paging accepts `--all`
-/// too and ignores it, because its one response already holds every item.
+/// too and prints the entire response.
 fn list_args(cmd: ClapCommand, operation: &Operation) -> ClapCommand {
     if operation.has_parameter("limit") {
         PaginationFlags::augment_args(cmd)
@@ -1278,12 +1284,12 @@ fn list_args(cmd: ClapCommand, operation: &Operation) -> ClapCommand {
     }
 }
 
-/// `--all` on a list without paging, such as `environments list`: accepted and ignored.
+/// `--all` on a list without paging, such as `environments list`: disable previews.
 fn all_at_once_arg() -> Arg {
     Arg::new("all_at_once")
         .long("all")
         .action(ArgAction::SetTrue)
-        .help("No effect: this list shows every item at once")
+        .help("Show the complete list without output limits")
         .help_heading("Query")
 }
 
@@ -1969,6 +1975,18 @@ mod tests {
         assert!(missing.is_empty(), "lists without --all: {missing:?}");
     }
 
+    #[test]
+    fn all_enables_full_output_for_local_lists() {
+        for resource in ["organizations", "environments", "profiles"] {
+            let default = Invocation::try_parse_from(["voltage", resource, "list"]).unwrap();
+            assert!(!default.global.full_output, "{resource} list");
+
+            let all = Invocation::try_parse_from(["voltage", resource, "list", "--all"]).unwrap();
+            assert!(all.global.full_output, "{resource} list --all");
+        }
+    }
+
+    // The local command variant ignores --all. Global output handling consumes it.
     #[test]
     fn all_is_ignored_by_local_lists_and_rejected_by_other_local_commands() {
         let parse = |args: &[&str]| {
