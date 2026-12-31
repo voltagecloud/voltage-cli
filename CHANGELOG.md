@@ -6,6 +6,10 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 Version 0.3.0 will release these changes. Its date is set when it ships.
 
+### Saved logins
+
+- When you move a saved login from a file to the keychain, interactive profile setup reuses the new login and avoids an extra keychain read.
+
 ### Hold invoices
 
 - `payments settle --help` now shows only the supported `--preimage-file` input and removes the incorrect advice to supply a JSON body.

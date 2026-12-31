@@ -16,7 +16,9 @@ A credential's secret is kept in one store, chosen when you log in or import a k
 - `keychain` (default): the macOS Keychain, the Linux Secret Service, or the Windows Credential Manager, under the service name `voltage-cli`.
 - `file`: an owner-only file under `credentials/`, for machines without an unlocked keychain, such as headless Linux.
 
-A command reads a secret from its store once and keeps it in memory until it exits, because the macOS Keychain can ask for approval on every read. A login refresh reads it again under the credential lock. To stop the prompts, select **Always Allow** when macOS asks, or log in with `--credential-store file`.
+Within one command, the CLI reuses a secret it read or saved for the same account and store. Moving a login from a file to the keychain lets profile setup use the newly saved login without reading it back. Nothing is cached across commands.
+
+Taking the credential lock clears remembered secrets so refresh, replacement and logout can see changes made by another process. The OS may still prompt for reads, writes or removal, including a second read when a login is near expiry. macOS Keychain decides when to ask for approval. Mock store tests count reads but cannot predict the dialogs on a particular Mac.
 
 ## Profiles
 

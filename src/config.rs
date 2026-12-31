@@ -597,12 +597,21 @@ impl Settings {
     /// The secret saved for `name` in `store`, as it was written. A secret this process has
     /// already read or written is not read again.
     fn read_secret(&self, name: &str, store: CredentialStore) -> Result<Zeroizing<String>> {
+        self.read_secret_with(name, store, || self.fetch_secret(name, store))
+    }
+
+    fn read_secret_with(
+        &self,
+        name: &str,
+        store: CredentialStore,
+        fetch: impl FnOnce() -> Result<Zeroizing<String>>,
+    ) -> Result<Zeroizing<String>> {
         if let Some((held, secret)) = self.secrets().get(name)
             && *held == store
         {
             return Ok(secret.clone());
         }
-        let secret = self.fetch_secret(name, store)?;
+        let secret = fetch()?;
         self.secrets()
             .insert(name.to_owned(), (store, secret.clone()));
         Ok(secret)
@@ -657,7 +666,14 @@ impl Settings {
     /// Remove the secret saved for `name` in `store`, whatever store its account names. A
     /// secret that is already gone is not an error, so `logout --local` can remove its account.
     fn delete_secret(&self, name: &str, store: CredentialStore) -> Result<()> {
-        self.secrets().remove(name);
+        // After a store change, cleanup targets the old store. Keep the newly written
+        // secret for profile discovery, which otherwise prompts for keychain access again.
+        {
+            let mut secrets = self.secrets();
+            if secrets.get(name).is_some_and(|(held, _)| *held == store) {
+                secrets.remove(name);
+            }
+        }
         match store {
             CredentialStore::File => {
                 fs::remove_file(self.credential_path(name)).or_else(|error| match error.kind() {
@@ -1421,6 +1437,45 @@ mod tests {
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
         dir
+    }
+
+    #[tokio::test]
+    async fn old_file_cleanup_keeps_the_new_keychain_login_until_the_next_lock() {
+        use std::cell::Cell;
+        let dir = private_tempdir();
+        let settings = settings(dir.path().to_path_buf());
+        let keychain = CredentialStore::Keychain;
+        let terminal = Terminal::new(true, true);
+        let reads = Cell::new(0);
+        let read = |name: &str| {
+            settings
+                .read_secret_with(name, keychain, || {
+                    reads.set(reads.get() + 1);
+                    serialized(&login("rotated"))
+                })
+                .unwrap()
+        };
+
+        settings
+            .write_credential("me", CredentialStore::File, &login("old"))
+            .unwrap();
+        // Model the cache immediately after a successful write to the new store.
+        let new = serialized(&login("new")).unwrap();
+        settings
+            .secrets()
+            .insert("me".into(), (keychain, new.clone()));
+        settings.delete_secret("me", CredentialStore::File).unwrap();
+        assert!(!settings.credential_path("me").exists());
+        assert!(read("me") == new);
+        assert_eq!(reads.get(), 0);
+
+        read("other");
+        read("other");
+        assert_eq!(reads.get(), 1);
+        let _lock = settings.lock(terminal).await.unwrap();
+        assert!(read("me") == serialized(&login("rotated")).unwrap());
+        read("me");
+        assert_eq!(reads.get(), 2);
     }
 
     /// A command reads a secret from its store once, because the macOS Keychain can ask for
