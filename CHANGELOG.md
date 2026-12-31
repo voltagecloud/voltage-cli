@@ -31,6 +31,8 @@ Version 0.3.0 will release these changes. Its date is set when it ships.
 
 ### Other changes
 
+- Switching from file storage to the keychain now reuses the new login for profile discovery within the same process. The OS can still prompt for keychain access.
+
 - `voltage context --format env` prints the effective organization, environment, and wallet as `VOLTAGE_*` dotenv lines, the names the `voltage-api` agent skill's helper reads, so a profile's scope can be handed to it. It leaves out unset values, never prints a credential, and fails with exit code 2 when more than one environment is selected.
 - A command that ignores a set `VOLTAGE_*` variable, because `--profile` or a flag such as `--wallet` takes precedence, says so on stderr with one `warning:` line per variable, even with `--quiet`. Before, only `voltage context` reported it, so the CLI and a tool that lets the variable win could act on different wallets in one shell. Stdout is unchanged. `auth import-key` and `profiles create`, which save what their flags name, do not warn about the flags they were given.
 - `organizations list`, `environments list`, and `profiles list` accept `--all` to show every item. Before, they rejected it.
