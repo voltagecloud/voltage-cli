@@ -6,6 +6,10 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 Version 0.3.0 will release these changes. Its date is set when it ships.
 
+### Output
+
+- Repeatable reads now preview up to 100 rows and 65,536 bytes on stdout. Use `--full-output` for one complete response or `--all` for the entire list.
+
 ### Error recovery
 
 - Recoverable errors now suggest a single read-only command on stderr. Machine errors include the same optional `error.recovery_command`. Payment lookups use the original ID even when the submission outcome is unknown.

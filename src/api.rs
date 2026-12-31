@@ -18,7 +18,7 @@ use crate::{
     dry_run, durable,
     error::{CredentialSources, ErrorDetail, ErrorKind, Recovery, ResponseLimit},
     input::{PaginationMode, Request, check_settlement},
-    output::{Envelope, LiveScreen, NextStep, Outcome, Output},
+    output::{Envelope, LiveScreen, NextStep, Outcome, Output, Page},
     payment::{Currency, PaymentDirection, PaymentView, ReceiveKind, WaitProgress, WaitTarget},
     preimage::Preimage,
     price::{PRICE_URL, PriceService, UsdPerBtc},
@@ -198,6 +198,17 @@ struct Response {
     body: Value,
     /// Server pacing for the next poll, from `x-retry-after-ms` or `retry-after`.
     retry_after: Option<Duration>,
+}
+
+impl Response {
+    fn into_envelope(self, resource_id: Option<Uuid>, settled: Outcome) -> Envelope {
+        let outcome = if self.status == 202 {
+            Outcome::Accepted
+        } else {
+            settled
+        };
+        Envelope::new(Some(self.status), self.body, resource_id, outcome)
+    }
 }
 
 struct Api {
@@ -1015,7 +1026,7 @@ impl Call<'_> {
             ReadThen::PaymentWait { until, .. } => self.wait_for_payment(response, until).await,
             ReadThen::SessionProjection => {
                 let response = self.await_session_projection(response).await?;
-                self.write_pages(response, Outcome::Retrieved, false).await
+                self.write_pages(response, false).await
             }
             ReadThen::Watch { interval_seconds } => {
                 self.watch(response, Duration::from_secs(interval_seconds))
@@ -1023,11 +1034,10 @@ impl Call<'_> {
             }
             ReadThen::Pages { follow } => {
                 if operation.id == OperationId::GetWallet && self.out.on_terminal() {
-                    self.lead_with_balance(&response.body).await?;
+                    self.lead_with_balance(&response.body).await;
                 }
                 let empty = watch::items(&response.body).is_empty();
-                self.write_pages(response, Outcome::Retrieved, follow)
-                    .await?;
+                self.write_pages(response, follow).await?;
                 // Only an unfiltered list is empty because nothing was made yet.
                 let unfiltered =
                     self.invocation.filters.is_empty() && self.invocation.query.is_empty();
@@ -1114,7 +1124,7 @@ impl Call<'_> {
 
     /// On a terminal, put the wallet's balance and recent activity above its fields. The
     /// price and payments reads are best effort: a failure leaves its line out.
-    async fn lead_with_balance(&self, wallet: &Value) -> Result<()> {
+    async fn lead_with_balance(&mut self, wallet: &Value) {
         let mut headline = balance::Headline::from_wallet(wallet);
         if headline.priceable.is_some() {
             let base = self.global.price_url.as_deref().unwrap_or(PRICE_URL);
@@ -1165,7 +1175,7 @@ impl Call<'_> {
         }
         let glyphs = self.api.terminal.glyphs();
         let depth = Depth::detect(|name| std::env::var(name).ok());
-        self.out.preface(&headline.lines(glyphs, depth))
+        self.out.headline(&headline.lines(glyphs, depth));
     }
 
     /// Reserve hold hashes and persist recovery data before recording submission.
@@ -1237,7 +1247,10 @@ impl Call<'_> {
                     Outcome::Succeeded
                 };
                 let accepted = response.status == 202;
-                self.write_pages(response, settled, false).await?;
+                self.out.write(
+                    response.into_envelope(self.request.resource_id, settled),
+                    &self.api.secrets(),
+                )?;
                 if accepted
                     && self.out.is_human()
                     && let Some(step) = next_step(self.invocation, scope, self.request.resource_id)
@@ -1955,34 +1968,36 @@ struct Pages {
 }
 
 impl Call<'_> {
-    /// Write the response, then follow pages when `follow`: collected for JSON, streamed for
-    /// NDJSON. A 202 is reported as accepted; any other status as `settled`.
-    async fn write_pages(
-        &mut self,
-        mut response: Response,
-        settled: Outcome,
-        follow: bool,
-    ) -> Result<()> {
+    /// One read is a preview. Explicit traversal validates before emitting each page.
+    async fn write_pages(&mut self, mut response: Response, follow: bool) -> Result<()> {
+        let operation = self.invocation.operation;
+        let paged = operation.has_parameter("limit") && !response.body.is_array();
+        let follow = follow && paged;
+        let cursor_only = !operation.has_parameter("offset");
         let mut pages = Vec::new();
         let mut cursors = BTreeSet::new();
         loop {
-            let next = if follow {
-                next_page(&response.body, &self.request)?
+            let next = if paged {
+                next_page(&response.body, &self.request, cursor_only)
             } else {
-                None
+                Ok(None)
             };
-            let outcome = if response.status == 202 {
-                Outcome::Accepted
-            } else {
-                settled
-            };
-            let envelope = Envelope::new(
-                Some(response.status),
-                response.body,
-                self.request.resource_id,
-                outcome,
-            );
-            if follow && self.out.collects_pages() {
+            let envelope = response.into_envelope(self.request.resource_id, Outcome::Retrieved);
+            if !follow {
+                let page = match next {
+                    Ok(Some(_)) => Page::More,
+                    Ok(None) => Page::Complete,
+                    Err(_) => Page::Unavailable,
+                };
+                return self.out.read(
+                    envelope,
+                    &self.api.secrets(),
+                    self.global.full_output || self.invocation.all,
+                    page,
+                );
+            }
+            let next = next?;
+            if self.out.collects_pages() {
                 pages.push(envelope);
             } else {
                 self.out.write(envelope, &self.api.secrets())?;
@@ -2004,7 +2019,7 @@ impl Call<'_> {
                 Error::timeout("Pagination deadline exceeded; use a longer --timeout")
             })??;
         }
-        if follow && self.out.collects_pages() {
+        if self.out.collects_pages() {
             self.out.write(
                 Envelope::new(
                     Some(200),
@@ -2046,40 +2061,82 @@ struct PageView {
 }
 
 /// The query change that fetches the next page, or `None` at the end.
-fn next_page(body: &Value, request: &Request) -> Result<Option<(String, String)>> {
-    let page = PageView::deserialize(body).unwrap_or_default();
-    if request.pagination_mode() == PaginationMode::Cursor
-        && (page.has_more.is_some() || page.next_cursor.is_some())
-    {
-        if page.has_more == Some(false) {
+fn next_page(
+    body: &Value,
+    request: &Request,
+    cursor_only: bool,
+) -> Result<Option<(String, String)>> {
+    let page =
+        PageView::deserialize(body).map_err(|_| Error::transport("Invalid pagination metadata"))?;
+    let query = |key: &str| {
+        request
+            .query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let limit = page.limit.or_else(|| query("limit")?.parse().ok());
+    let count = page.items.or(page.entries).unwrap_or_default();
+    let short = limit.is_some_and(|limit| (count as u64) < limit);
+    let cursor_mode = request.pagination_mode() == PaginationMode::Cursor
+        && query("pagination").is_some()
+        && (page.has_more.is_some() || page.next_cursor.is_some() || query("cursor").is_some());
+    if cursor_only || cursor_mode {
+        return page.cursor_step(query("cursor"), short);
+    }
+    page.offset_step(request, count, short)
+}
+
+impl PageView {
+    fn cursor_step(self, current: Option<&str>, short: bool) -> Result<Option<(String, String)>> {
+        if let Some(cursor) = self.next_cursor {
+            if cursor.is_empty()
+                || cursor.trim() != cursor
+                || cursor.chars().any(char::is_control)
+                || current == Some(cursor.as_str())
+            {
+                return Err(Error::transport(
+                    "Invalid cursor: pagination did not advance",
+                ));
+            }
+            if self.has_more != Some(false) {
+                return Ok(Some(("cursor".into(), cursor)));
+            }
+        }
+        if self.has_more == Some(false) || (self.has_more.is_none() && short) {
             return Ok(None);
         }
-        if let Some(cursor) = page.next_cursor.filter(|cursor| !cursor.is_empty()) {
-            return Ok(Some(("cursor".into(), cursor)));
+        Err(Error::transport(
+            "API returned no cursor and did not confirm the end of pagination",
+        ))
+    }
+
+    fn offset_step(
+        self,
+        request: &Request,
+        count: usize,
+        short: bool,
+    ) -> Result<Option<(String, String)>> {
+        if count == 0 && self.has_more == Some(true) {
+            return Err(Error::transport("Pagination did not advance"));
         }
-        if page.has_more == Some(true) {
-            return Err(Error::transport(
-                "API indicates more pages but returned no cursor",
-            ));
+        if self.has_more == Some(false) || count == 0 {
+            return Ok(None);
         }
-        return Ok(None);
+        let offset = self.offset.or_else(|| request.offset()).unwrap_or(0);
+        let next = offset
+            .checked_add(count as u64)
+            .ok_or_else(|| Error::transport("Pagination overflow"))?;
+        if next <= request.offset().unwrap_or_default() {
+            return Err(Error::transport("Pagination did not advance"));
+        }
+        if self.total.is_some_and(|total| next >= total)
+            || (self.total.is_none() && self.has_more.is_none() && short)
+        {
+            return Ok(None);
+        }
+        Ok(Some(("offset".into(), next.to_string())))
     }
-    if page.has_more == Some(false) {
-        return Ok(None);
-    }
-    let Some(count) = page.items.or(page.entries).filter(|count| *count > 0) else {
-        return Ok(None);
-    };
-    let offset = page.offset.or_else(|| request.offset()).unwrap_or(0);
-    let next = offset
-        .checked_add(count as u64)
-        .ok_or_else(|| Error::transport("Pagination overflow"))?;
-    if page.total.is_some_and(|total| next >= total)
-        || page.limit.is_some_and(|limit| (count as u64) < limit)
-    {
-        return Ok(None);
-    }
-    Ok(Some(("offset".into(), next.to_string())))
 }
 
 #[cfg(test)]
@@ -2445,17 +2502,22 @@ mod tests {
     fn cursor_pagination_stops() {
         let request = list_request(&["payments", "list"]);
         assert!(
-            next_page(&json!({"has_more":false}), &request)
+            next_page(&json!({"has_more":false}), &request, false)
                 .unwrap()
                 .is_none()
         );
-        assert!(next_page(&json!({"has_more":true}), &request).is_err());
+        assert!(next_page(&json!({"has_more":true}), &request, false).is_err());
         assert_eq!(
-            next_page(&json!({"has_more":true,"next_cursor":"abc"}), &request).unwrap(),
+            next_page(
+                &json!({"has_more":true,"next_cursor":"abc"}),
+                &request,
+                false
+            )
+            .unwrap(),
             Some(("cursor".into(), "abc".into()))
         );
         assert!(
-            next_page(&json!({"items":[1,2]}), &request)
+            next_page(&json!({"items":[1,2]}), &request, false)
                 .unwrap()
                 .is_some()
         );
@@ -2471,32 +2533,51 @@ mod tests {
             "--query",
             "limit=2",
         ]);
+        for page in [
+            json!({"items":[],"has_more":true}),
+            json!({"items":[1],"offset":0}),
+        ] {
+            assert!(
+                next_page(&page, &request, false)
+                    .unwrap_err()
+                    .message
+                    .contains("did not advance")
+            );
+        }
+        assert_eq!(
+            next_page(&json!({"items":[1],"total":30}), &request, false).unwrap(),
+            Some(("offset".into(), "21".into()))
+        );
         assert_eq!(request.pagination_mode(), PaginationMode::Offset);
         assert_eq!(
-            next_page(&json!({"items":[1,2],"has_more":true}), &request).unwrap(),
+            next_page(&json!({"items":[1,2],"has_more":true}), &request, false).unwrap(),
             Some(("offset".into(), "22".into()))
         );
         assert_eq!(
-            next_page(&json!({"entries":[1,2],"offset":40}), &request).unwrap(),
+            next_page(&json!({"entries":[1,2],"offset":40}), &request, false).unwrap(),
             Some(("offset".into(), "42".into()))
         );
         assert!(
-            next_page(&json!({"items":[1],"limit":2}), &request)
+            next_page(&json!({"items":[1],"limit":2}), &request, false)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            next_page(&json!({"items":[1,2],"total":22}), &request)
+            next_page(&json!({"items":[1,2],"total":22}), &request, false)
                 .unwrap()
                 .is_none()
         );
-        assert!(next_page(&json!({"items":[]}), &request).unwrap().is_none());
         assert!(
-            next_page(&json!({"has_more":false,"items":[1,2]}), &request)
+            next_page(&json!({"items":[]}), &request, false)
                 .unwrap()
                 .is_none()
         );
-        assert!(next_page(&json!({"items":[1],"offset":u64::MAX}), &request).is_err());
+        assert!(
+            next_page(&json!({"has_more":false,"items":[1,2]}), &request, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(next_page(&json!({"items":[1],"offset":u64::MAX}), &request, false).is_err());
     }
 
     #[test]

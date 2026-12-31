@@ -26,6 +26,7 @@ Generated from the command definitions by `VOLTAGE_BLESS=1 cargo test`; do not e
 | `--color WHEN` | When to color human output and help (`auto`, `always`, `never`); default `auto` |
 | `--no-color` | Same as --color never |
 | `-q`, `--quiet` | Hide optional progress and notices, not errors, results, or recovery IDs |
+| `--full-output` | Show the complete read result or current page |
 
 ## Safety
 
