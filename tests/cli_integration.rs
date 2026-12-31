@@ -3000,6 +3000,60 @@ async fn a_described_change_sends_nothing_records_nothing_and_omits_private_valu
 }
 
 #[tokio::test]
+async fn uncertain_webhook_changes_only_suggest_a_read_that_checks_the_change() {
+    let lookup = format!("voltage webhooks get {RESOURCE} --org {ORG} --env {ENV}");
+    for action in ["start", "stop", "test"] {
+        let expected = (action != "test").then_some(lookup.as_str());
+        for machine in [false, true] {
+            let (server, dir) = fixture().await;
+            let path =
+                format!("/organizations/{ORG}/environments/{ENV}/webhooks/{RESOURCE}/{action}");
+            respond_once(
+                &server,
+                route("POST", path),
+                ResponseTemplate::new(503).set_body_json(json!({"error":"unavailable"})),
+            )
+            .await;
+            let mut cmd = Command::from_std(human_process_at(dir.path(), &server.uri()));
+            if machine {
+                cmd.arg("--json");
+            } else {
+                cmd.args(["--output", "table"]);
+            }
+            let failed = cmd
+                .args([
+                    "webhooks",
+                    action,
+                    RESOURCE,
+                    "--org",
+                    ORG,
+                    "--env",
+                    ENV,
+                    "--execute",
+                ])
+                .assert()
+                .code(1);
+            assert!(stderr(&failed).contains("The change may have been applied"));
+            if machine {
+                let report = json_error(&failed);
+                assert_eq!(
+                    report["error"].get("recovery_command"),
+                    expected.map(Value::from).as_ref()
+                );
+            } else {
+                let err = stderr(&failed);
+                let commands: Vec<_> = err
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("next: "))
+                    .collect();
+                assert_eq!(commands, expected.into_iter().collect::<Vec<_>>());
+            }
+            server.verify().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn webhook_test_without_data_sends_the_test_event() {
     let (server, dir) = fixture().await;
     let test_path = format!("/organizations/{ORG}/environments/{ENV}/webhooks/{RESOURCE}/test");

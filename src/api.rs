@@ -1293,7 +1293,7 @@ fn uncertain(mut error: Error, request: &Request, scope: &Scope) -> Error {
         .response_status()
         .is_some_and(|status| !(400..500).contains(&status))
     {
-        return error.and_hint("The change may have been applied. Verify the original resource or contact support before deciding what to do next.");
+        return error.with_recovery(Recovery::VerifySubmission).and_hint("The change may have been applied. Verify the original resource or contact support before deciding what to do next.");
     }
     error
 }
@@ -1538,6 +1538,8 @@ impl SubmissionState {
             OperationId::RequestAQuote => OperationId::GetAQuoteAsUser,
             OperationId::CreateWebhook
             | OperationId::UpdateWebhook
+            | OperationId::StartWebhookAsUser
+            | OperationId::StopWebhookAsUser
             | OperationId::DeleteWebhook => OperationId::GetWebhook,
             OperationId::DeleteWallet | OperationId::UpdateWallet | OperationId::CreateWallet => {
                 OperationId::GetWallet

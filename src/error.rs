@@ -158,6 +158,7 @@ impl ErrorDetail {
 #[derive(Debug)]
 pub(crate) enum Recovery {
     Automatic,
+    VerifySubmission,
     CheckCredential,
     CheckScope,
     CheckTokenSource,

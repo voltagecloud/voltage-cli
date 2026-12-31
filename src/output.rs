@@ -514,6 +514,7 @@ fn recovery_command(error: &Error, lookup: Option<String>) -> Option<String> {
         }
         Recovery::ListWallets(org) => return Some(format!("voltage wallets list --org {org}")),
         Recovery::ListWebhooks(org) => return Some(format!("voltage webhooks list --org {org}")),
+        Recovery::VerifySubmission => return lookup,
         Recovery::Automatic => {}
     }
     if let Some(command) = lookup {
