@@ -227,6 +227,8 @@ impl Envelope {
 pub struct Output {
     format: OutputFormat,
     pub(crate) budget: Budget,
+    /// Render once with the next table so the byte limit covers both.
+    pub(crate) headline: Vec<Line>,
     show_secrets: bool,
     file: Option<File>,
     color: ColorChoice,
@@ -265,6 +267,7 @@ impl Output {
         Ok(Self {
             format,
             budget,
+            headline: Vec::new(),
             show_secrets,
             file,
             color,
@@ -301,7 +304,7 @@ impl Output {
         self.format == OutputFormat::Table && self.file.is_none() && std::io::stdout().is_terminal()
     }
 
-    /// Lines that lead the result on an interactive stdout, such as a wallet's balance.
+    /// Standalone feedback confirmation on an interactive stdout.
     pub fn preface(&self, lines: &[Line]) -> Result<()> {
         let text: String = lines
             .iter()
@@ -393,7 +396,9 @@ impl Output {
                 ..human::View::plain()
             }
         });
-        let rendered = self.budget.render(&mut envelope, table)?;
+        let rendered =
+            self.budget
+                .render(&mut envelope, table, std::mem::take(&mut self.headline))?;
         if table.is_some() {
             write_stdout_styled(&rendered, self.color)?;
             if let Some(next) = &envelope.next {

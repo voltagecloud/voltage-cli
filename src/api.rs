@@ -987,7 +987,7 @@ impl Call<'_> {
             }
             ReadThen::Pages { follow } => {
                 if operation.id == OperationId::GetWallet && self.out.on_terminal() {
-                    self.lead_with_balance(&response.body).await?;
+                    self.lead_with_balance(&response.body).await;
                 }
                 if self.out.budget == Budget::Page && !may_continue(&response.body, &self.request) {
                     self.out.budget = Budget::Read;
@@ -1081,7 +1081,7 @@ impl Call<'_> {
 
     /// On a terminal, put the wallet's balance and recent activity above its fields. The
     /// price and payments reads are best effort: a failure leaves its line out.
-    async fn lead_with_balance(&self, wallet: &Value) -> Result<()> {
+    async fn lead_with_balance(&mut self, wallet: &Value) {
         let mut headline = balance::Headline::from_wallet(wallet);
         if headline.priceable.is_some() {
             let base = self.global.price_url.as_deref().unwrap_or(PRICE_URL);
@@ -1132,7 +1132,7 @@ impl Call<'_> {
         }
         let glyphs = self.api.terminal.glyphs();
         let depth = Depth::detect(|name| std::env::var(name).ok());
-        self.out.preface(&headline.lines(glyphs, depth))
+        self.out.headline = headline.lines(glyphs, depth);
     }
 
     /// Reserve hold hashes and persist recovery data before recording submission.
