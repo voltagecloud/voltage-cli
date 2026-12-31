@@ -9,6 +9,7 @@ Version 0.3.0 will release these changes. Its date is set when it ships.
 ### Output
 
 - Repeatable reads now preview up to 100 rows and 65,536 bytes on stdout. Use `--full-output` for one complete response or `--all` for the entire list.
+- Bills and paginated wallets now report `Continuation unavailable` when a short or empty page lacks both a next cursor and explicit confirmation that the list ended.
 
 ### Error recovery
 

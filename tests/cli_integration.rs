@@ -9981,6 +9981,49 @@ async fn preview_rejects_invalid_pagination_before_requesting_another_page() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_cursor_only_pages_require_a_confirmed_end() {
+    for list in ["bills", "wallets"] {
+        for items in [json!([{"id": RESOURCE}]), json!([])] {
+            for mut body in [
+                json!({}),
+                json!({"has_more":null}),
+                json!({"has_more":false}),
+            ] {
+                let confirmed = body["has_more"] == false;
+                body["items"] = items.clone();
+                if list == "wallets" {
+                    body["total_count"] = json!(3);
+                }
+                let (server, dir) = fixture().await;
+                Mock::given(method("GET"))
+                    .respond_with(ok(body))
+                    .mount(&server)
+                    .await;
+                let args = [list, "list", "--org", ORG, "--limit", "2"];
+                let preview = cli(dir.path(), &server).args(args).assert().success();
+                let page = json_stdout(&preview);
+                assert_eq!(page["data"]["items"], items);
+                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+                let all = cli(dir.path(), &server).args(args).arg("--all").assert();
+                if confirmed {
+                    assert!(page.get("continuation").is_none());
+                    assert!(page.get("truncated").is_none());
+                    all.success();
+                } else {
+                    assert_eq!(page["truncated"], true);
+                    assert_eq!(page["continuation"], "Continuation unavailable");
+                    assert!(page["data"].get("next_cursor").is_none());
+                    assert!(
+                        stderr(&all.failure()).contains("did not confirm the end of pagination")
+                    );
+                }
+                assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preview_keeps_array_shape_and_redaction_in_all_formats() {
     let (server, dir) = fixture().await;
     let rows = vec![json!({"id":"é","secret":"sensitive"}); 101];

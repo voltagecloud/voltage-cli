@@ -2082,13 +2082,17 @@ fn next_page(
         && query("pagination").is_some()
         && (page.has_more.is_some() || page.next_cursor.is_some() || query("cursor").is_some());
     if cursor_only || cursor_mode {
-        return page.cursor_step(query("cursor"), short);
+        return page.cursor_step(query("cursor"), !cursor_only && short);
     }
     page.offset_step(request, count, short)
 }
 
 impl PageView {
-    fn cursor_step(self, current: Option<&str>, short: bool) -> Result<Option<(String, String)>> {
+    fn cursor_step(
+        self,
+        current: Option<&str>,
+        infer_end: bool,
+    ) -> Result<Option<(String, String)>> {
         if let Some(cursor) = self.next_cursor {
             if cursor.is_empty()
                 || cursor.trim() != cursor
@@ -2103,7 +2107,7 @@ impl PageView {
                 return Ok(Some(("cursor".into(), cursor)));
             }
         }
-        if self.has_more == Some(false) || (self.has_more.is_none() && short) {
+        if self.has_more == Some(false) || (self.has_more.is_none() && infer_end) {
             return Ok(None);
         }
         Err(Error::transport(
