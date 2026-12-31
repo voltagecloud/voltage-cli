@@ -6,6 +6,11 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 Version 0.3.0 will release these changes. Its date is set when it ships.
 
+### Error recovery
+
+- Recoverable errors now suggest a single read-only command on stderr. Machine errors include the same optional `error.recovery_command`. Payment lookups use the original ID even when the submission outcome is unknown.
+- Payment conflicts point to the original payment and scope. Checkout token read errors explain how to fix the input. Parse errors honor clustered output flags such as `-qojson`.
+
 ### Hold invoices
 
 - `payments settle --help` now shows only the supported `--preimage-file` input and removes the incorrect advice to supply a JSON body.

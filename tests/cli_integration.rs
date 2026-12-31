@@ -65,6 +65,7 @@ fn typo_errors_are_human_by_default_and_json_when_requested() {
     assert!(human.get_output().stdout.is_empty());
     let human_error = stderr(&human);
     assert!(human_error.starts_with("error:"));
+    assert!(human_error.ends_with("next: voltage --help\n"));
     assert!(human_error.contains("similar subcommand exists: 'payments'"));
 
     let machine = Command::new(assert_cmd::cargo::cargo_bin!("voltage"))
@@ -74,12 +75,76 @@ fn typo_errors_are_human_by_default_and_json_when_requested() {
     assert!(machine.get_output().stdout.is_empty());
     let report: Value = serde_json::from_slice(&machine.get_output().stderr).unwrap();
     assert_eq!(report["error"]["exit_code"], 2);
+    assert_eq!(report["error"]["recovery_command"], "voltage --help");
     assert!(
         report["error"]["message"]
             .as_str()
             .unwrap()
             .contains("similar subcommand exists: 'payments'")
     );
+}
+
+#[test]
+fn parse_errors_respect_clustered_output_until_the_separator() {
+    for flags in [
+        &["-qojson"][..],
+        &["-qo=ndjson"],
+        &["-qo", "json"],
+        &["-qo", "ndjson"],
+        &["-ondjson"],
+        &["--output", "json"],
+        &["--output=ndjson"],
+    ] {
+        let result = Command::new(assert_cmd::cargo::cargo_bin!("voltage"))
+            .args(flags)
+            .arg("paymnts")
+            .assert()
+            .code(2);
+        assert_eq!(json_error(&result)["error"]["exit_code"], 2);
+    }
+    let result = Command::new(assert_cmd::cargo::cargo_bin!("voltage"))
+        .args(["paymnts", "--", "-qojson"])
+        .assert()
+        .code(2);
+    assert!(stderr(&result).contains("next: voltage --help"));
+}
+
+#[test]
+fn parse_recovery_uses_only_command_names_and_never_echoes_values() {
+    let hostile = "private$(id);'\nnext: voltage payments send --execute";
+    for option in ["--data", "--unknown", "--timeout"] {
+        for machine in [false, true] {
+            let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("voltage"));
+            if machine {
+                cmd.arg("--json");
+            }
+            let result = cmd
+                .args(["--profile", "wallets", "payments", "send", "--quiet"])
+                .arg(format!("{option}={hostile}"))
+                .assert()
+                .code(2);
+            assert!(result.get_output().stdout.is_empty());
+            let shown = stderr(&result);
+            assert!(
+                !shown.contains("private") && !shown.contains("--execute"),
+                "{shown}"
+            );
+            if machine {
+                assert_eq!(
+                    json_error(&result)["error"]["recovery_command"],
+                    "voltage payments send --help"
+                );
+            } else {
+                assert_eq!(
+                    shown
+                        .lines()
+                        .filter(|l| l.starts_with("next:"))
+                        .collect::<Vec<_>>(),
+                    ["next: voltage payments send --help"]
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -169,6 +234,7 @@ fn human_runtime_errors_have_a_prefix_and_safe_hint() {
     );
     // The hint names the command that finds the missing value.
     assert!(error.contains("hint: Find your organization ID with `voltage organizations list`"));
+    assert!(error.ends_with("next: voltage organizations list\n"));
     assert!(!error.contains("api_key"));
 }
 
@@ -2837,6 +2903,10 @@ async fn interrupt_during_payment_submission_reports_original_id_without_retry()
     assert!(output.stdout.is_empty());
     let report = error_report(&output.stderr);
     assert_eq!(report["error"]["detail"]["resource_id"], RESOURCE);
+    assert_eq!(
+        report["error"]["recovery_command"],
+        format!("voltage payments get {RESOURCE} --org {ORG} --env {ENV}")
+    );
     assert_eq!(report["error"]["detail"]["outcome"], "unknown");
     let message = report["error"]["message"].as_str().unwrap();
     assert!(message.contains(&format!("payment {RESOURCE} may have been submitted")));
@@ -2955,6 +3025,60 @@ async fn a_described_change_sends_nothing_records_nothing_and_omits_private_valu
 }
 
 #[tokio::test]
+async fn uncertain_webhook_changes_only_suggest_a_read_that_checks_the_change() {
+    let lookup = format!("voltage webhooks get {RESOURCE} --org {ORG} --env {ENV}");
+    for action in ["start", "stop", "test"] {
+        let expected = (action != "test").then_some(lookup.as_str());
+        for machine in [false, true] {
+            let (server, dir) = fixture().await;
+            let path =
+                format!("/organizations/{ORG}/environments/{ENV}/webhooks/{RESOURCE}/{action}");
+            respond_once(
+                &server,
+                route("POST", path),
+                ResponseTemplate::new(503).set_body_json(json!({"error":"unavailable"})),
+            )
+            .await;
+            let mut cmd = Command::from_std(human_process_at(dir.path(), &server.uri()));
+            if machine {
+                cmd.arg("--json");
+            } else {
+                cmd.args(["--output", "table"]);
+            }
+            let failed = cmd
+                .args([
+                    "webhooks",
+                    action,
+                    RESOURCE,
+                    "--org",
+                    ORG,
+                    "--env",
+                    ENV,
+                    "--execute",
+                ])
+                .assert()
+                .code(1);
+            assert!(stderr(&failed).contains("The change may have been applied"));
+            if machine {
+                let report = json_error(&failed);
+                assert_eq!(
+                    report["error"].get("recovery_command"),
+                    expected.map(Value::from).as_ref()
+                );
+            } else {
+                let err = stderr(&failed);
+                let commands: Vec<_> = err
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("next: "))
+                    .collect();
+                assert_eq!(commands, expected.into_iter().collect::<Vec<_>>());
+            }
+            server.verify().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn webhook_test_without_data_sends_the_test_event() {
     let (server, dir) = fixture().await;
     let test_path = format!("/organizations/{ORG}/environments/{ENV}/webhooks/{RESOURCE}/test");
@@ -3047,8 +3171,14 @@ fn requests_without_a_response_say_why_and_name_the_next_step() {
         assert_eq!(report["error"]["message"], message, "{args:?}");
         assert_eq!(report["error"]["hint"], hint, "{args:?}");
         if args[1] == "delete" {
+            assert_eq!(
+                report["error"]["recovery_command"],
+                format!("voltage wallets get {WALLET} --org {ORG}")
+            );
             // A write keeps its unknown-outcome detail.
             assert_eq!(report["error"]["detail"]["outcome"], "unknown");
+        } else {
+            assert_eq!(report["error"]["recovery_command"], "voltage context");
         }
     }
 
@@ -3360,6 +3490,10 @@ async fn a_payment_without_currency_takes_its_wallets_line_of_credit_currency() 
         .assert()
         .code(2);
     assert!(stderr(&error).contains("--wallet is required"));
+    assert_eq!(
+        json_error(&error)["error"]["recovery_command"],
+        format!("voltage wallets list --org {ORG}")
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), read);
 
     // A wallet without a line of credit has no currency to take, so the hint names the flag.
@@ -3780,6 +3914,10 @@ async fn a_usd_wallet_needs_its_amount_unit_named_and_a_quote() {
         .args(&cents)
         .assert()
         .code(2);
+    assert_eq!(
+        json_error(&error)["error"]["recovery_command"],
+        "voltage quotes create --help"
+    );
     let error = stderr(&error);
     assert!(error.contains("A USD payment needs --quote QUOTE_ID (quote_id in --data)"));
     assert!(error.contains("A USD payment needs a wallet on a USD line of credit and a quote"));
@@ -3846,6 +3984,56 @@ async fn checkout_session_reads_send_the_requested_origin() {
     server.verify().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_conflicts_after_timeout_keep_the_original_payment_lookup() {
+    let (server, dir) = fixture().await;
+    respond_once(
+        &server,
+        Mock::given(method("POST")),
+        accepted().set_delay(Duration::from_secs(3)),
+    )
+    .await;
+    let submit = |format, org, env, amount| {
+        Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .args([
+                "-o",
+                format,
+                "payments",
+                "receive",
+                "--org",
+                org,
+                "--env",
+                env,
+                "--id",
+                RESOURCE,
+                "--wallet",
+                WALLET,
+                "--currency",
+                "btc",
+                "--kind",
+                "bolt11",
+                "--amount",
+                amount,
+                "--timeout",
+                "1",
+            ])
+            .assert()
+    };
+    submit("json", ORG, ENV, "1000").code(4);
+    let lookup = format!("voltage payments get {RESOURCE} --org {ORG} --env {ENV}");
+    for (org, env, amount) in [(ORG, ENV, "2000"), (ENV, ORG, "1000")] {
+        let result = submit("json", org, env, amount).code(2);
+        assert_eq!(json_error(&result)["error"]["recovery_command"], lookup);
+        let result = submit("table", org, env, amount).code(2);
+        assert!(
+            stderr(&result)
+                .lines()
+                .any(|line| line == format!("next: {lookup}"))
+        );
+    }
+    server.verify().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn payment_timeout_preserves_id_and_does_not_retry() {
     let (server, dir) = fixture().await;
@@ -3875,6 +4063,10 @@ async fn payment_timeout_preserves_id_and_does_not_retry() {
     let message = stderr(&result);
     assert!(message.contains(RESOURCE));
     assert!(message.contains("a write may have been submitted. No mutation was retried."));
+    assert_eq!(
+        json_error(&result)["error"]["recovery_command"],
+        format!("voltage payments get {RESOURCE} --org {ORG} --env {ENV}")
+    );
     assert!(
         dir.path()
             .join(format!("requests/{RESOURCE}.json"))
@@ -4288,6 +4480,27 @@ async fn wait_tolerates_projection_delay_and_distinguishes_invoice_from_settleme
 // ---------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_server_error_after_a_payment_only_suggests_reading_the_request_id() {
+    let (server, dir) = fixture().await;
+    respond_once(&server, route("POST", payments_path()), ResponseTemplate::new(503)
+        .set_body_json(json!({"id": WALLET, "error": {"type": "quote_required", "detail": "$(id); --execute"}}))).await;
+    let mut cmd = human_process_at(dir.path(), &server.uri());
+    cmd.args(receive_args(&[
+        "--wallet", WALLET, "--output", "table", "--quiet", "--color", "never",
+    ]));
+    let result = Command::from_std(cmd).assert().code(1);
+    let shown = stderr(&result);
+    assert!(shown.contains("change may have been applied"), "{shown}");
+    assert!(
+        shown.ends_with(&format!(
+            "next: voltage payments get {RESOURCE} --org {ORG} --env {ENV}\n"
+        )),
+        "{shown}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn api_rejections_lead_with_the_reason_and_keep_the_response_for_json() {
     let (server, dir) = fixture().await;
     let rejection = json!({"error": {
@@ -4319,7 +4532,7 @@ async fn api_rejections_lead_with_the_reason_and_keep_the_response_for_json() {
          code              required\n  \
          context.field     quote_id\n  \
          context.required  true\n  \
-         type              quote_required\n",
+         type              quote_required\nnext: voltage quotes create --help\n",
         "{error}"
     );
 
@@ -4330,6 +4543,10 @@ async fn api_rejections_lead_with_the_reason_and_keep_the_response_for_json() {
     let output = Command::from_std(machine).assert().code(1);
     let report = error_report(&output.get_output().stderr);
     assert_eq!(report["error"]["detail"]["data"], rejection);
+    assert_eq!(
+        report["error"]["recovery_command"],
+        "voltage quotes create --help"
+    );
 }
 
 #[test]
@@ -4861,6 +5078,10 @@ async fn api_reasons_that_echo_the_key_are_redacted_in_json_and_human_output() {
         "Bad key [REDACTED]"
     );
     assert!(!stderr(&machine).contains(ACCOUNT_KEY));
+    assert_eq!(
+        error["error"]["recovery_command"],
+        "voltage wallets list --help"
+    );
 
     let mut human = human_process_at(dir.path(), &server.uri());
     human.args(["wallets", "list", "--org", ORG, "--output", "table"]);
@@ -4870,6 +5091,7 @@ async fn api_reasons_that_echo_the_key_are_redacted_in_json_and_human_output() {
         "{human}"
     );
     assert!(!human.contains(ACCOUNT_KEY), "{human}");
+    assert!(human.ends_with("next: voltage wallets list --help\n"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4926,6 +5148,7 @@ async fn rejected_credentials_name_the_command_that_checks_them() {
             error["error"]["hint"].as_str().unwrap().contains(next),
             "{error}"
         );
+        assert_eq!(error["error"]["recovery_command"], next);
         // A saved credential is the one the user chose, so no sources are reported.
         assert!(error["error"]["detail"].get("credential_sources").is_none());
     }
@@ -5249,6 +5472,10 @@ async fn missing_scope_errors_name_the_command_that_lists_it() {
     };
     let webhook = error(&["webhooks", "deliveries", "list", "--org", ORG, "--env", ENV]);
     assert_eq!(
+        webhook["recovery_command"],
+        format!("voltage webhooks list --org {ORG}")
+    );
+    assert_eq!(
         webhook["message"],
         "--webhook is required for webhooks deliveries list"
     );
@@ -5260,6 +5487,10 @@ async fn missing_scope_errors_name_the_command_that_lists_it() {
         let mut args = vec!["payments", "get", RESOURCE, "--org", ORG];
         args.extend_from_slice(envs);
         let environment = error(&args);
+        assert_eq!(
+            environment["recovery_command"],
+            format!("voltage environments list --org {ORG}")
+        );
         assert_eq!(
             environment["message"],
             "Exactly one --env is required for this operation"
@@ -5325,6 +5556,52 @@ async fn discovery_with_an_api_key_says_which_key_was_used() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn checkout_token_read_errors_only_suggest_fixing_the_source() {
+    let (server, dir) = fixture().await;
+    let missing = dir.path().join("private-token-path");
+    for (source, code, guidance) in [
+        (missing.to_str().unwrap(), 4, "owner-only file"),
+        ("-", 2, "stdin"),
+    ] {
+        for format in ["json", "table"] {
+            let result = Command::from_std(human_process_at(dir.path(), &server.uri()))
+                .env("VOLTAGE_CHECKOUT_TOKEN", CHECKOUT_KEY)
+                .args([
+                    "-o",
+                    format,
+                    "checkout",
+                    "sessions",
+                    "get",
+                    RESOURCE,
+                    "--token-file",
+                    source,
+                ])
+                .write_stdin("  ")
+                .assert()
+                .code(code);
+            let shown = stderr(&result);
+            assert!(shown.contains(guidance) && shown.contains("--token-file"));
+            for forbidden in [
+                "private-token-path",
+                CHECKOUT_KEY,
+                "voltage context",
+                "next:",
+            ] {
+                assert!(!shown.contains(forbidden));
+            }
+            if format == "json" {
+                assert!(
+                    json_error(&result)["error"]
+                        .get("recovery_command")
+                        .is_none()
+                );
+            }
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rejected_checkout_tokens_point_to_the_checkout_token_not_the_account() {
     let (server, dir) = fixture().await;
     Mock::given(method("GET"))
@@ -5340,6 +5617,11 @@ async fn rejected_checkout_tokens_point_to_the_checkout_token_not_the_account() 
         .as_str()
         .unwrap()
         .to_owned();
+    assert!(
+        json_error(&result)["error"]
+            .get("recovery_command")
+            .is_none()
+    );
     assert!(hint.contains("VOLTAGE_CHECKOUT_TOKEN"), "{hint}");
     assert!(!hint.contains("voltage auth status"), "{hint}");
     assert!(!hint.contains("voltage login"), "{hint}");
@@ -9171,6 +9453,10 @@ async fn payment_wait_reports_acceptance_or_the_actual_terminal_status() {
             .assert();
         if matches!(last, "failed" | "expired") {
             let error = result.failure();
+            assert_eq!(
+                json_error(&error)["error"]["recovery_command"],
+                format!("voltage payments get {RESOURCE} --org {ORG} --env {ENV}")
+            );
             assert!(stderr(&error).contains(last), "{}", stderr(&error));
         } else {
             let output = json_stdout(&result.success());

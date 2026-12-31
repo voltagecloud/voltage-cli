@@ -13,6 +13,7 @@ use crate::{
         SettleFlags, UpdateWalletFlags, UpdateWebhookFlags, WalletFlags, WebhookFlags,
     },
     config::{InputSource, ORGANIZATION_HINT, Scope, WALLET_HINT, WEBHOOK_HINT},
+    error::Recovery,
     payment::{Amount, AmountUnit, Currency, Network, PaymentDirection, ReceiveKind},
     preimage::Preimage,
     registry::{Method, Operation, OperationId, Parameter, ParameterLocation, ScopeParameter},
@@ -601,9 +602,15 @@ fn send_body(
 pub(crate) const WALLET_REQUIRED: &str = "--wallet is required for payment creation";
 
 fn payment(flags: &PaymentFlags, alias: Option<PaymentDirection>, scope: &Scope) -> Result<Value> {
-    let wallet = scope
-        .wallet
-        .ok_or_else(|| Error::usage(WALLET_REQUIRED).with_hint(WALLET_HINT))?;
+    let wallet = scope.wallet.ok_or_else(|| {
+        Error::usage(WALLET_REQUIRED)
+            .with_hint(WALLET_HINT)
+            .with_recovery(
+                scope
+                    .org
+                    .map_or(Recovery::ListOrganizations, Recovery::ListWallets),
+            )
+    })?;
     let checked = checked_payment(flags, alias)?;
     let currency = require(flags.currency, "currency")?;
     match checked {
@@ -772,7 +779,8 @@ fn check_payload(
         if payload.is_usd() && !payload.has("quote_id") {
             return Err(
                 Error::usage("A USD payment needs --quote QUOTE_ID (quote_id in --data)")
-                    .with_hint(USD_PAYMENT_HINT),
+                    .with_hint(USD_PAYMENT_HINT)
+                    .with_recovery(Recovery::QuoteHelp),
             );
         }
         match alias {
@@ -830,14 +838,25 @@ fn path(
                 Some(ScopeParameter::Organization) => {
                     Error::usage(format!("--org is required for {command}"))
                         .with_hint(ORGANIZATION_HINT)
+                        .with_recovery(Recovery::ListOrganizations)
                 }
                 Some(ScopeParameter::Wallet) => {
                     Error::usage(format!("--wallet is required for {command}"))
                         .with_hint(WALLET_HINT)
+                        .with_recovery(
+                            scope
+                                .org
+                                .map_or(Recovery::ListOrganizations, Recovery::ListWallets),
+                        )
                 }
                 Some(ScopeParameter::Webhook) => {
                     Error::usage(format!("--webhook is required for {command}"))
                         .with_hint(WEBHOOK_HINT)
+                        .with_recovery(
+                            scope
+                                .org
+                                .map_or(Recovery::ListOrganizations, Recovery::ListWebhooks),
+                        )
                 }
                 // `single_env` above already reports a missing or ambiguous --env.
                 Some(ScopeParameter::Environment | ScopeParameter::Environments) | None => {

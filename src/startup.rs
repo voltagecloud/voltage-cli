@@ -75,7 +75,10 @@ pub async fn run() -> ExitCode {
             }
             process_exit(error.kind.exit_code())
         }
-        Err(error) => fail(error, format, color),
+        Err(error) => {
+            report_error(&error, format, color, submission.lookup_command());
+            process_exit(error.kind.exit_code())
+        }
     }
 }
 
@@ -84,9 +87,11 @@ fn fail_parse(failure: ParseFailure, json_errors: bool, color: ColorChoice) -> E
         ParseFailure::Validation(error) => {
             fail(error, OutputFormat::select(json_errors, None), color)
         }
-        ParseFailure::Clap(error) if error.use_stderr() && json_errors => {
-            fail(Error::usage(error.to_string()), OutputFormat::Json, color)
-        }
+        ParseFailure::Clap(error) if error.use_stderr() => fail(
+            Error::usage(cli::parse_message(&error)),
+            OutputFormat::select(json_errors, Some(OutputFormat::Table)),
+            color,
+        ),
         ParseFailure::Clap(error) => {
             let writes_stdout = !error.use_stderr();
             let exit_code = error.exit_code();
@@ -102,7 +107,7 @@ fn fail_parse(failure: ParseFailure, json_errors: bool, color: ColorChoice) -> E
 }
 
 fn fail(error: Error, format: OutputFormat, color: ColorChoice) -> ExitCode {
-    report_error(&error, format, color);
+    report_error(&error, format, color, None);
     process_exit(error.kind.exit_code())
 }
 
