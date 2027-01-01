@@ -47,6 +47,44 @@ On interactive stderr a payment wait reads as a timeline: `› Payment ID accept
 
 Human output and help are colored on a terminal: `error:` is red, `hint:` cyan, and `details:` dim, and color only marks a label, so the words read the same without it. `--color always|never` (or `--no-color`) decides; otherwise `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR`, `TERM=dumb`, and whether each stream is a terminal decide, in that order, separately for stdout and stderr. Help headers and usage are Voltage orange: 24-bit with `COLORTERM=truecolor`, 256-color on a `256color` terminal, and bold elsewhere; every other color is one of the 16 basic colors your terminal theme sets. JSON, NDJSON, `--output-file`, and completions are never colored, even with `--color always`.
 
-Human errors start with `error:`, which leads with the API's reason when it rejects a request with a client error (HTTP 4xx), and may include a safe `hint:` and an indented `details:` block of `field  value` lines. `--json` reports the complete API response in `error.detail`, and makes command-line parse errors machine-readable as well as runtime errors. A final `next:` line gives the [recovery command](exit-codes.md#recovery-command) when one is available. A downstream consumer that closes stdout early is treated as successful pipeline completion.
+Errors go to stderr in the format the command uses; see [Errors](#errors) for the JSON error object and human layout. A final `next:` line (or `error.recovery_command` in JSON) gives the [recovery command](exit-codes.md#recovery-command) when one is available. A downstream consumer that closes stdout early is treated as successful pipeline completion.
 
-Related: [scripting](../guides/scripting.md), [safety model](../concepts/safety-model.md#secrets-and-redaction).
+## Errors
+
+When JSON or NDJSON output is active (`--json`, `--output json|ndjson`, or piped stdout for runtime and validation errors; for command-line parse errors, pass `--json` or `-o json|ndjson`, including clustered forms such as `-qojson` before `--`), stderr receives one compact JSON line (pretty-printed below for readability):
+
+```json
+{
+  "error": {
+    "message": "Voltage API returned HTTP 400: Quote is required for payment",
+    "exit_code": 1,
+    "hint": "A wallet on a USD line of credit needs a quote for each payment. Create one with `voltage quotes create`, wait until `voltage quotes get QUOTE_ID` shows it, then pass --quote QUOTE_ID. A wallet on a BTC line of credit needs no quote.",
+    "recovery_command": "voltage quotes create --help",
+    "detail": {
+      "http_status": 400,
+      "data": {
+        "error": {
+          "type": "quote_required",
+          "code": "required",
+          "detail": "Quote is required for payment",
+          "context": {
+            "field": "quote_id",
+            "required": true
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+- **Envelope fields**: `error.message` and `error.exit_code` are always present. `error.hint` and `error.recovery_command` appear only when a safe hint or [recovery command](exit-codes.md#recovery-command) is available. `error.detail` is always present and is `null` when no structured detail applies.
+- **API fields in `error.detail.data`**: For a non-2xx JSON response from the Voltage API, `error.detail` carries `http_status` and `data` (the parsed API response body). Structured API errors place `type`, `code`, `detail`, and `context` inside `error.detail.data.error`, alongside any sibling fields the API returns (such as `request_id`). On client errors (HTTP 4xx), when `data.error` parses with a string `detail`, `error.message` leads with it (`Voltage API returned HTTP 400: ...`); for `feature_flag_disabled`, it also notes that Voltage must enable the feature for the organization. On server errors (HTTP 5xx), the API's text stays out of `error.message` (`Voltage API returned HTTP 500`) and remains in `error.detail.data`. Other failure classes use their own `error.detail` shapes (unknown-outcome writes, pending payment waits, terminal payment records, expired logins, wallet shortlists, or failed `--all-orgs` listings).
+- **HTTP status vs. exit codes**: `error.detail.http_status` is the HTTP status returned by the API; `error.exit_code` (and the process exit code) is the CLI failure class from [exit codes](exit-codes.md). HTTP `401` and `403` map to exit code `3`, and every other non-2xx HTTP status (including `400`, `404`, `422`, `429`, and `5xx`) maps to exit code `1`. A `2xx` response whose body is not valid JSON exits `4`.
+- **Redaction**: Known secret keys (such as `api_key`, `access_token`, `refresh_token`, `shared_secret`, `secret`, and `preimage`, matched case-insensitively at any depth) and any credential presented by the request are replaced with `[REDACTED]` in `error.message` and `error.detail`. `--show-secrets` does not disable error redaction. See [secrets and redaction](../concepts/safety-model.md#secrets-and-redaction).
+- **`VOLTAGE_API_KEY` 403 `credential_sources`**: On HTTP `403` when the request used the ambient `VOLTAGE_API_KEY` environment variable (without `--profile` or `--account`), `error.detail.credential_sources` reports where the key and organization came from, such as `{"credential":"environment","organization":"flag"}` (`organization` is `"flag"` for `--org`, `"environment"` for `VOLTAGE_ORGANIZATION_ID`, or `"unset"`). Saved credentials, checkout tokens, and HTTP `401` omit `credential_sources`. Exception: when the API responds with `error.type` equal to `"missing_credentials"` (such as on HTTP `403` or `400`), the CLI keeps the original `http_status` and its mapped exit code (`3` for 403, `1` for 400), but uses the HTTP 401 hint and `voltage auth status` recovery command and omits `credential_sources` even for `VOLTAGE_API_KEY`.
+- **Non-JSON and empty responses**: An empty non-2xx body reports `Voltage API returned HTTP <status>` with `error.detail` set to `{"http_status":<status>,"data":null}` (plus `credential_sources` on a 403 to `VOLTAGE_API_KEY`). A non-empty non-JSON body (such as an HTML gateway page) is omitted rather than echoed: `error.message` is `HTTP <status>: non-JSON response omitted`, the exit code is `4` for `2xx`, `3` for `401`/`403`, and `1` for other non-2xx, and `error.detail` is `null` — except on HTTP `403` to `VOLTAGE_API_KEY`, which still reports `{"http_status":403,"data":null,"credential_sources":{...}}` — while auth hints and recovery commands still apply. Responses over 64 MiB or interrupted mid-body exit `4` (with `error.detail: null` on reads, or the unknown-outcome detail on writes). A checkout event stream that returns a non-2xx status reports `Event stream returned HTTP <status>` with `error.detail: null` and the same HTTP-to-exit-code mapping.
+- **Network failures and timeouts**: When no HTTP response arrives, the command exits `4` with no `http_status`, naming the failure class (connect timeout after the fixed 10-second connect limit, response timeout at `--timeout` or the auth service's fixed 30-second limit, TLS handshake failure, connection failure, or closed connection) without exposing raw transport errors. Failed reads report `error.detail: null`, suggest retrying or checking the URL, network, or TLS trust, and set `recovery_command` to `voltage context`. Writes that fail on transport report `error.detail` with `outcome: "unknown"`, the resource and scope IDs, and an action to query the original ID before resubmitting; `recovery_command` names that lookup when known, and timeouts or dropped connections never advise retrying blindly. Payment wait and `--all` pagination deadlines exit `5`; a timed-out payment wait reports `{"resource_id":"<UUID>","outcome":"pending"}` in `error.detail` and its lookup command in `recovery_command`.
+- **Human output**: Human errors on stderr start with `error: <message>`, followed by `hint:` when present, an indented `details:` block of `field  value` lines (nested fields joined by dots) when structured detail adds information, and a final `next:` line when a recovery command is available. For API errors with a `data.error` object, `details:` unwraps `data.error` alongside sibling fields (such as `request_id`), and on HTTP 4xx omits `data.error.detail` when `error:` already shows that reason (keeping it when `error:` does not, such as on 5xx or untyped errors). Empty or `null` details and details that repeat the hint (such as a BOLT11 wallet shortlist) omit `details:`. On an interactive terminal, labels are colored per [Streams](#streams), API text is stripped of control, bidirectional, and invisible characters, and a described change without `--execute` (exit code `6`) prints `› Send it: add --execute, or set VOLTAGE_EXECUTE=1` instead of `error:`.
+
+Related: [scripting](../guides/scripting.md), [safety model](../concepts/safety-model.md#secrets-and-redaction), [exit codes](exit-codes.md).
