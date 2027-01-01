@@ -69,8 +69,14 @@ const HOLD_HASH_DIR: &str = "hold-hashes";
 enum Authorization {
     /// An account credential, with its sources when it is `VOLTAGE_API_KEY`.
     Account(ApiCredential, Option<CredentialSources>),
-    CheckoutSession(Secret),
+    CheckoutSession {
+        token: Secret,
+        session_id: Option<Uuid>,
+    },
     CheckoutStream(Secret),
+    /// `checkout streams create` sends checkout session tokens in the request body rather
+    /// than in an auth header, and never falls back to the account credential.
+    CheckoutStreamCreate,
     None,
 }
 
@@ -88,11 +94,15 @@ impl Authorization {
                 resolver.resolve_organization(scope).await?,
                 resolver.credential_sources,
             ),
-            AuthScheme::CheckoutSession => {
-                Self::CheckoutSession(checkout_token(invocation, "VOLTAGE_CHECKOUT_TOKEN").await?)
-            }
+            AuthScheme::CheckoutSession => Self::CheckoutSession {
+                token: checkout_token(invocation, "VOLTAGE_CHECKOUT_TOKEN").await?,
+                session_id: invocation.resource_id,
+            },
             AuthScheme::CheckoutStream => {
                 Self::CheckoutStream(checkout_token(invocation, "VOLTAGE_STREAM_TOKEN").await?)
+            }
+            AuthScheme::None if invocation.operation.id == OperationId::CreateEventStreamToken => {
+                Self::CheckoutStreamCreate
             }
             AuthScheme::None => Self::None,
         })
@@ -103,44 +113,82 @@ impl Authorization {
         match self {
             Self::Account(ApiCredential::ApiKey(secret), _)
             | Self::Account(ApiCredential::OrganizationToken(secret), _)
-            | Self::CheckoutSession(secret)
+            | Self::CheckoutSession { token: secret, .. }
             | Self::CheckoutStream(secret) => vec![secret.expose()],
-            Self::None => Vec::new(),
+            Self::CheckoutStreamCreate | Self::None => Vec::new(),
         }
     }
 
     /// The next step when the API rejects this credential (401) or what it can reach (403).
     /// Checkout tokens are never the account credential, so they name their own source.
-    fn rejection_recovery(&self, status: u16) -> Recovery {
-        match (self, status) {
-            (Self::Account(..), 401) => Recovery::CheckCredential,
-            (Self::Account(..), 403) => Recovery::CheckScope,
-            (Self::CheckoutSession(_) | Self::CheckoutStream(_), 401 | 403) => {
-                Recovery::CheckTokenSource
-            }
+    fn rejection_recovery(&self, status: u16, kind: ApiErrorType) -> Recovery {
+        match (self, status, kind) {
+            (Self::Account(..), 401, _) => Recovery::CheckCredential,
+            (Self::Account(..), 403, _) => Recovery::CheckScope,
+            (
+                Self::CheckoutSession {
+                    session_id: Some(session_id),
+                    ..
+                },
+                403,
+                ApiErrorType::CheckoutOriginForbidden,
+            ) => Recovery::CheckoutAllowedOrigins(*session_id),
+            (
+                Self::CheckoutSession { .. } | Self::CheckoutStream(_) | Self::CheckoutStreamCreate,
+                401 | 403,
+                _,
+            ) => Recovery::CheckTokenSource,
             _ => Recovery::Automatic,
         }
     }
 
-    fn rejection_hint(&self, status: u16) -> Option<Cow<'static, str>> {
-        let hint = match (self, status) {
-            (Self::Account(ApiCredential::ApiKey(_), _), 401) => {
+    fn rejection_hint(&self, status: u16, kind: ApiErrorType) -> Option<Cow<'static, str>> {
+        let hint = match (self, status, kind) {
+            (Self::Account(ApiCredential::ApiKey(_), _), 401, _) => {
                 "Check the key with `voltage auth status`; the API does not accept it."
             }
-            (Self::Account(ApiCredential::OrganizationToken(_), _), 401) => {
+            (Self::Account(ApiCredential::OrganizationToken(_), _), 401, _) => {
                 "Check the credential with `voltage auth status`. To sign in again, run `voltage login --account NAME`."
             }
-            (Self::Account(_, Some(sources)), 403) => {
+            (Self::Account(_, Some(sources)), 403, _) => {
                 return Some(environment_key_hint(sources.organization).into());
             }
-            (Self::Account(_, None), 403) => {
+            (Self::Account(_, None), 403, _) => {
                 "Check the organization, environment, and credential in use with `voltage context`."
             }
-            (Self::CheckoutSession(_), 401 | 403) => {
+            (
+                Self::CheckoutSession {
+                    session_id: Some(session_id),
+                    ..
+                },
+                403,
+                ApiErrorType::CheckoutOriginForbidden,
+            ) => {
+                return Some(
+                    format!(
+                        "Check that --origin matches an allowed origin for this checkout session; `voltage checkout sessions allowed-origins {session_id}` shows the allowed origins."
+                    )
+                    .into(),
+                );
+            }
+            (
+                Self::CheckoutSession { .. } | Self::CheckoutStream(_) | Self::CheckoutStreamCreate,
+                403,
+                ApiErrorType::CheckoutOriginForbidden,
+            ) => {
+                "Check that --origin matches an allowed origin for the checkout session; `voltage checkout sessions allowed-origins SESSION_ID` shows a session's allowed origins."
+            }
+            (Self::CheckoutSession { .. }, 401 | 403, _) => {
                 "Check that --token-file or VOLTAGE_CHECKOUT_TOKEN holds this checkout session's token; checkout never uses the account credential."
             }
-            (Self::CheckoutStream(_), 401 | 403) => {
+            (Self::CheckoutStream(_), 401 | 403, _) => {
                 "Check that --token-file or VOLTAGE_STREAM_TOKEN holds this checkout stream's token; checkout never uses the account credential."
+            }
+            (Self::CheckoutStreamCreate, 401, _) => {
+                "Check that each token in checkout_tokens in the request body is a valid checkout session token; checkout never uses the account credential."
+            }
+            (Self::CheckoutStreamCreate, 403, _) => {
+                "Check that the checkout_tokens in the request body are allowed for this checkout stream request; checkout never uses the account credential."
             }
             _ => return None,
         };
@@ -168,6 +216,16 @@ fn environment_key_hint(organization: Source) -> String {
     format!(
         "The API key came from VOLTAGE_API_KEY{organization}. Check that the key can reach the organization, environment, and wallet in use, which `voltage context` shows, or pass --account NAME or unset VOLTAGE_API_KEY to use a saved login."
     )
+}
+
+/// Nonempty checkout session tokens submitted in a `checkout streams create` request body.
+fn checkout_stream_create_tokens(body: Option<&Value>) -> impl Iterator<Item = &str> {
+    body.and_then(|value| value.get("checkout_tokens"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|token| !token.is_empty())
 }
 
 /// A checkout credential from `--token-file`, else from `variable`.
@@ -238,6 +296,18 @@ impl Api {
         self.authorization.secrets()
     }
 
+    /// Secrets to scrub from API error payloads. Stream creation submits checkout session
+    /// tokens in the request body rather than in an auth header, so include every nonempty
+    /// submitted token here without changing request auth or successful secret delivery.
+    fn error_secrets<'a>(&'a self, request_body: Option<&'a Value>) -> Vec<&'a str> {
+        let mut secrets = self.secrets();
+        if matches!(self.authorization, Authorization::CheckoutStreamCreate) {
+            secrets.extend(checkout_stream_create_tokens(request_body));
+            secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        }
+        secrets
+    }
+
     fn request(
         &self,
         method: reqwest::Method,
@@ -254,11 +324,11 @@ impl Api {
                 request.header("x-api-key", key.expose())
             }
             Authorization::Account(ApiCredential::OrganizationToken(token), _)
-            | Authorization::CheckoutSession(token) => request.bearer_auth(token.expose()),
+            | Authorization::CheckoutSession { token, .. } => request.bearer_auth(token.expose()),
             Authorization::CheckoutStream(token) => {
                 request.query(&[("stream_token", token.expose())])
             }
-            Authorization::None => request,
+            Authorization::CheckoutStreamCreate | Authorization::None => request,
         };
         if let Some(origin) = &self.origin {
             request = request.header("Origin", origin.as_str());
@@ -276,7 +346,7 @@ impl Api {
         method: Method,
         path: &str,
         query: &[(String, String)],
-        body: Option<&Value>,
+        request_body: Option<&Value>,
     ) -> Result<Response> {
         let read_only = method.is_read_only();
         let _progress = self.terminal.progress(if read_only {
@@ -285,7 +355,7 @@ impl Api {
             "Submitting request..."
         });
         let response = self
-            .request(method.into(), path, query, body)
+            .request(method.into(), path, query, request_body)
             .send()
             .await
             .map_err(|error| {
@@ -334,8 +404,12 @@ impl Api {
                 Error {
                     response_status: Some(status),
                     retry_after,
-                    recovery: self.authorization.rejection_recovery(status),
-                    hint: self.authorization.rejection_hint(status),
+                    recovery: self
+                        .authorization
+                        .rejection_recovery(status, ApiErrorType::Other),
+                    hint: self
+                        .authorization
+                        .rejection_hint(status, ApiErrorType::Other),
                     // Only the sources are attached: an HTTP detail would make an HTML 404
                     // read as a missing resource.
                     detail: self
@@ -364,8 +438,13 @@ impl Api {
                 status
             };
             if (400..500).contains(&status) {
-                error.recovery = self.authorization.rejection_recovery(rejected_as);
-                if let Some(hint) = self.authorization.rejection_hint(rejected_as) {
+                error.recovery = self
+                    .authorization
+                    .rejection_recovery(rejected_as, rejection.kind);
+                if let Some(hint) = self
+                    .authorization
+                    .rejection_hint(rejected_as, rejection.kind)
+                {
                     error = error.with_hint(hint);
                 } else if let Some(hint) = rejection.hint() {
                     error = error.with_hint(hint).with_recovery(Recovery::QuoteHelp);
@@ -378,7 +457,7 @@ impl Api {
                     data: body,
                     credential_sources: self.authorization.credential_sources(rejected_as),
                 })
-                .redacted(&self.secrets()));
+                .redacted(&self.error_secrets(request_body)));
         }
         Ok(Response {
             status,
@@ -392,7 +471,7 @@ impl Api {
     }
 
     /// Follow a checkout event stream, writing one envelope per event until it closes.
-    async fn stream(&self, request: &Request, out: &mut Output) -> Result<()> {
+    async fn stream(&self, request: &Request, deadline: Instant, out: &mut Output) -> Result<()> {
         let response = self
             .terminal
             .during(
@@ -413,14 +492,29 @@ impl Api {
             })?;
         let status = response.status().as_u16();
         if !response.status().is_success() {
+            let rejection = match bounded_body(response, MAX_RESPONSE_BYTES).await {
+                Ok(bytes) if !bytes.is_empty() => serde_json::from_slice::<ApiErrorView>(&bytes)
+                    .map(|view| view.error.kind)
+                    .unwrap_or_default(),
+                _ => ApiErrorType::Other,
+            };
+            let rejected_as = if rejection == ApiErrorType::MissingCredentials {
+                401
+            } else {
+                status
+            };
             return Err(Error {
-                recovery: self.authorization.rejection_recovery(status),
-                hint: self.authorization.rejection_hint(status),
+                response_status: Some(status),
+                recovery: self
+                    .authorization
+                    .rejection_recovery(rejected_as, rejection),
+                hint: self.authorization.rejection_hint(rejected_as, rejection),
                 ..Error::new(
                     ErrorKind::for_http_status(status),
                     format!("Event stream returned HTTP {status}"),
                 )
-            });
+            }
+            .redacted(&self.secrets()));
         }
         if !response
             .headers()
@@ -436,10 +530,20 @@ impl Api {
         loop {
             let chunk = self
                 .terminal
-                .during("Waiting for checkout event...", stream.next())
-                .await;
+                .during(
+                    "Waiting for checkout event...",
+                    tokio::time::timeout_at(deadline, stream.next()),
+                )
+                .await
+                .map_err(|_| checkout_watch_timeout())?;
             let Some(chunk) = chunk else { break };
-            let chunk = chunk.map_err(|_| Error::transport("Checkout stream disconnected"))?;
+            let chunk = chunk.map_err(|error| {
+                if error.is_timeout() {
+                    checkout_watch_timeout()
+                } else {
+                    Error::transport("Checkout stream disconnected")
+                }
+            })?;
             pending.extend_from_slice(&chunk);
             if pending.len() > MAX_EVENT_BYTES {
                 return Err(Error::transport("Event stream line exceeds 1 MiB"));
@@ -458,6 +562,12 @@ impl Api {
     }
 }
 
+fn checkout_watch_timeout() -> Error {
+    Error::timeout("Checkout event stream watch timed out")
+        .with_hint("Pass a larger --timeout to keep watching the checkout event stream.")
+        .with_recovery(Recovery::None)
+}
+
 pub(crate) enum BodyFailure {
     TooLarge,
     Interrupted,
@@ -470,9 +580,10 @@ const QUOTE_HINT: &str = "A wallet on a USD line of credit needs a quote for eac
 const QUOTE_MISMATCH_HINT: &str = "A quote must convert to exactly the payment's amount; `voltage quotes get QUOTE_ID` shows what it converts to. To pay a BTC invoice from a USD wallet, quote the invoice's BTC amount: --unit sats --to usd. To receive a USD amount, quote it: --unit usd --to btc.";
 
 /// Error types the CLI explains specially; the API's other types are shown as detail.
-#[derive(Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum ApiErrorType {
+    CheckoutOriginForbidden,
     FeatureFlagDisabled,
     /// Staging and production answer a key they do not recognize this way, not with 401.
     MissingCredentials,
@@ -533,7 +644,8 @@ impl ApiErrorBody {
                 // quoted amount X against requested amount Y". Change both sides together.
                 .filter(|detail| detail.contains("quoted amount "))
                 .map(|_| QUOTE_MISMATCH_HINT),
-            ApiErrorType::FeatureFlagDisabled
+            ApiErrorType::CheckoutOriginForbidden
+            | ApiErrorType::FeatureFlagDisabled
             | ApiErrorType::MissingCredentials
             | ApiErrorType::Other => None,
         }
@@ -705,7 +817,11 @@ pub async fn execute(
         _ => run,
     };
     match run {
-        Run::EventStream => call.api.stream(&call.request, call.out).await,
+        Run::EventStream => {
+            call.api
+                .stream(&call.request, call.deadline, call.out)
+                .await
+        }
         Run::Read(read) => {
             if matches!(read.then, ReadThen::Watch { .. }) {
                 resolver.submission.watching();
@@ -2249,19 +2365,83 @@ mod tests {
             None,
         ));
         assert_eq!(org.headers()["authorization"], "Bearer org");
-        let session = build(Authorization::CheckoutSession(Secret::new(
-            "session".into(),
-        )));
+        let session = build(Authorization::CheckoutSession {
+            token: Secret::new("session".into()),
+            session_id: Some(Uuid::nil()),
+        });
         assert_eq!(session.headers()["authorization"], "Bearer session");
         assert!(session.headers().get("x-api-key").is_none());
         let stream = build(Authorization::CheckoutStream(Secret::new("stream".into())));
         assert_eq!(stream.url().query(), Some("stream_token=stream"));
         assert!(stream.headers().get("authorization").is_none());
+        let stream_create = build(Authorization::CheckoutStreamCreate);
+        assert!(
+            stream_create.headers().get("authorization").is_none()
+                && stream_create.headers().get("x-api-key").is_none()
+                && stream_create.url().query().is_none()
+        );
         let public = build(Authorization::None);
         assert!(public.headers().get("authorization").is_none() && public.url().query().is_none());
         assert_eq!(
             api(Authorization::CheckoutStream(Secret::new("stream".into()))).secrets(),
             ["stream"]
+        );
+        assert!(
+            api(Authorization::CheckoutStreamCreate)
+                .secrets()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn stream_create_error_secrets_include_only_nonempty_submitted_checkout_tokens() {
+        let api = |authorization| Api {
+            client: reqwest::Client::new(),
+            base: "https://example.test".into(),
+            authorization,
+            origin: None,
+            terminal: Terminal::new(true, true),
+        };
+        let body = json!({
+            "checkout_tokens": [
+                "",
+                "vlt_co_short",
+                123,
+                null,
+                "vlt_co_short_extended",
+                {"nested": "ignored"}
+            ]
+        });
+        let stream_create = api(Authorization::CheckoutStreamCreate);
+        assert!(stream_create.secrets().is_empty());
+        assert_eq!(
+            stream_create.error_secrets(Some(&body)),
+            vec!["vlt_co_short_extended", "vlt_co_short"]
+        );
+        assert!(stream_create.error_secrets(None).is_empty());
+        assert!(
+            stream_create
+                .error_secrets(Some(&json!({"checkout_tokens": "not-an-array"})))
+                .is_empty()
+        );
+        assert!(
+            stream_create
+                .error_secrets(Some(&json!(["not-an-object"])))
+                .is_empty()
+        );
+        // Non-stream-create operations never treat body.checkout_tokens as auth secrets.
+        assert!(
+            api(Authorization::None)
+                .error_secrets(Some(&body))
+                .is_empty()
+        );
+        assert_eq!(
+            api(Authorization::Account(
+                ApiCredential::ApiKey(Secret::new("acct-key".into())),
+                None
+            ))
+            .error_secrets(Some(&body)),
+            vec!["acct-key"]
         );
     }
 
@@ -2311,7 +2491,9 @@ mod tests {
     fn credential_rejections_name_the_next_step_for_their_own_credential() {
         let account =
             Authorization::Account(ApiCredential::ApiKey(Secret::new("key".into())), None);
-        let hint = |authorization: &Authorization, status| authorization.rejection_hint(status);
+        let hint = |authorization: &Authorization, status| {
+            authorization.rejection_hint(status, ApiErrorType::Other)
+        };
         assert!(hint(&account, 401).unwrap().contains("voltage auth status"));
         // Signing in again cannot fix a rejected key, so only a login names `voltage login`.
         assert!(!hint(&account, 401).unwrap().contains("voltage login"));
@@ -2328,14 +2510,85 @@ mod tests {
         assert_eq!(account.credential_sources(403), None);
         assert_eq!(hint(&account, 404), None);
         assert_eq!(hint(&account, 500), None);
-        let session = Authorization::CheckoutSession(Secret::new("session".into()));
+        let session_id = Uuid::from_u128(42);
+        let session = Authorization::CheckoutSession {
+            token: Secret::new("session".into()),
+            session_id: Some(session_id),
+        };
         for status in [401, 403] {
             let next = hint(&session, status).unwrap();
             assert!(next.contains("VOLTAGE_CHECKOUT_TOKEN"), "{next}");
             assert!(!next.contains("voltage auth status"), "{next}");
+            assert!(!next.contains("--origin"), "{next}");
         }
+        let origin_hint = session
+            .rejection_hint(403, ApiErrorType::CheckoutOriginForbidden)
+            .unwrap();
+        assert!(
+            origin_hint.contains("--origin")
+                && origin_hint.contains(&format!(
+                    "voltage checkout sessions allowed-origins {session_id}"
+                )),
+            "{origin_hint}"
+        );
+        assert!(matches!(
+            session.rejection_recovery(403, ApiErrorType::CheckoutOriginForbidden),
+            Recovery::CheckoutAllowedOrigins(id) if id == session_id
+        ));
+        let unidentifiable_session = Authorization::CheckoutSession {
+            token: Secret::new("session".into()),
+            session_id: None,
+        };
+        assert!(
+            unidentifiable_session
+                .rejection_hint(403, ApiErrorType::CheckoutOriginForbidden)
+                .unwrap()
+                .contains("voltage checkout sessions allowed-origins SESSION_ID")
+        );
+        assert!(matches!(
+            unidentifiable_session.rejection_recovery(403, ApiErrorType::CheckoutOriginForbidden),
+            Recovery::CheckTokenSource
+        ));
         let stream = Authorization::CheckoutStream(Secret::new("stream".into()));
         assert!(hint(&stream, 401).unwrap().contains("VOLTAGE_STREAM_TOKEN"));
+        assert!(hint(&stream, 403).unwrap().contains("VOLTAGE_STREAM_TOKEN"));
+        assert!(
+            stream
+                .rejection_hint(403, ApiErrorType::CheckoutOriginForbidden)
+                .unwrap()
+                .contains("voltage checkout sessions allowed-origins SESSION_ID")
+        );
+        assert!(matches!(
+            stream.rejection_recovery(403, ApiErrorType::CheckoutOriginForbidden),
+            Recovery::CheckTokenSource
+        ));
+        let stream_create = Authorization::CheckoutStreamCreate;
+        assert!(
+            hint(&stream_create, 401)
+                .unwrap()
+                .contains("checkout_tokens")
+        );
+        assert!(
+            hint(&stream_create, 403)
+                .unwrap()
+                .contains("checkout_tokens")
+        );
+        assert!(
+            stream_create
+                .rejection_hint(403, ApiErrorType::CheckoutOriginForbidden)
+                .unwrap()
+                .contains("voltage checkout sessions allowed-origins SESSION_ID")
+        );
+        for (status, kind) in [
+            (401, ApiErrorType::Other),
+            (403, ApiErrorType::Other),
+            (403, ApiErrorType::CheckoutOriginForbidden),
+        ] {
+            assert!(matches!(
+                stream_create.rejection_recovery(status, kind),
+                Recovery::CheckTokenSource
+            ));
+        }
         assert_eq!(hint(&session, 404), None);
         assert_eq!(hint(&Authorization::None, 401), None);
     }
@@ -2352,7 +2605,7 @@ mod tests {
             )
         };
         let flagged = environment_key(Source::Flag);
-        let next = flagged.rejection_hint(403).unwrap();
+        let next = flagged.rejection_hint(403, ApiErrorType::Other).unwrap();
         assert!(
             next.starts_with(
                 "The API key came from VOLTAGE_API_KEY and the organization from --org."
@@ -2368,21 +2621,21 @@ mod tests {
         // A rejected key is not a scope problem, so a 401 reports no sources.
         assert!(
             flagged
-                .rejection_hint(401)
+                .rejection_hint(401, ApiErrorType::Other)
                 .unwrap()
                 .contains("voltage auth status")
         );
         assert_eq!(flagged.credential_sources(401), None);
         assert!(
             environment_key(Source::Environment)
-                .rejection_hint(403)
+                .rejection_hint(403, ApiErrorType::Other)
                 .unwrap()
                 .contains("the organization from VOLTAGE_ORGANIZATION_ID.")
         );
         // Without a known organization source, the hint names only the key.
         assert!(
             environment_key(Source::Unset)
-                .rejection_hint(403)
+                .rejection_hint(403, ApiErrorType::Other)
                 .unwrap()
                 .starts_with(
                     "The API key came from VOLTAGE_API_KEY. Check that the key can reach the organization, environment, and wallet in use"

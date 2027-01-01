@@ -526,7 +526,12 @@ struct ErrorBody<'a> {
 fn recovery_command(error: &Error, lookup: Option<String>) -> Option<String> {
     let help = || cli::recovery_help(std::env::args_os());
     match error.recovery {
-        Recovery::CheckTokenSource => return None,
+        Recovery::None | Recovery::CheckTokenSource => return None,
+        Recovery::CheckoutAllowedOrigins(session_id) => {
+            return Some(format!(
+                "voltage checkout sessions allowed-origins {session_id}"
+            ));
+        }
         Recovery::CheckCredential => return Some("voltage auth status".into()),
         Recovery::CheckScope => return Some("voltage context".into()),
         Recovery::QuoteHelp => return Some("voltage quotes create --help".into()),
@@ -813,5 +818,18 @@ mod tests {
             OutputFormat::Ndjson.is_machine_readable()
                 && !OutputFormat::Table.is_machine_readable()
         );
+    }
+
+    #[test]
+    fn checkout_recovery_commands_stay_validated_or_absent() {
+        let session_id = Uuid::from_u128(7);
+        let allowed =
+            Error::auth("forbidden").with_recovery(Recovery::CheckoutAllowedOrigins(session_id));
+        assert_eq!(
+            recovery_command(&allowed, None).as_deref(),
+            Some(format!("voltage checkout sessions allowed-origins {session_id}").as_str())
+        );
+        let suppressed = Error::timeout("timed out").with_recovery(Recovery::None);
+        assert_eq!(recovery_command(&suppressed, None), None);
     }
 }
