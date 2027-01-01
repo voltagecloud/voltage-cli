@@ -15,6 +15,9 @@ Version 0.4.0 will release these changes. Its date is set when it ships.
 
 - Recoverable errors now suggest a single read-only command on stderr. Machine errors include the same optional `error.recovery_command`. Payment lookups use the original ID even when the submission outcome is unknown.
 - Payment conflicts point to the original payment and scope. Checkout token read errors explain how to fix the input. Parse errors honor clustered output flags such as `-qojson`.
+- Confirmed `checkout_origin_forbidden` (HTTP 403) errors on `checkout sessions get`, `checkout streams create`, and `checkout events watch` now guide users to `--origin` and `voltage checkout sessions allowed-origins`; `checkout sessions get` suggests the read-only `voltage checkout sessions allowed-origins SESSION_ID` recovery command.
+- `checkout streams create` 401 and 403 rejections now give checkout-specific token guidance and omit `recovery_command` instead of falling back to `voltage auth status`.
+- `checkout events watch` now exits 5 with a timeout message (and no `voltage context` recovery command) when `--timeout` elapses after connecting, keeping exit 4 for real disconnects and preconnection failures.
 
 ### Security
 

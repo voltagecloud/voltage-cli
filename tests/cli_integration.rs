@@ -5796,6 +5796,600 @@ async fn interrupting_checkout_stream_returns_130_without_leaking_its_token() {
     assert!(!String::from_utf8_lossy(&output.stderr).contains("private-stream-token"));
 }
 
+const WRONG_ORIGIN: &str = "https://wrong.example.test";
+const STREAM_SECRET: &str = "private-stream-token";
+const ALLOWED_ORIGINS_HINT: &str = "voltage checkout sessions allowed-origins SESSION_ID";
+const NO_ACCOUNT_HINTS: &[&str] = &["voltage auth status", "voltage context"];
+const NO_ORIGIN_OR_ACCOUNT_HINTS: &[&str] = &[
+    "--origin",
+    "allowed-origins",
+    "voltage auth status",
+    "voltage context",
+    "next:",
+];
+
+fn assert_excludes(text: &str, forbidden: &[&str]) {
+    for needle in forbidden {
+        assert!(!text.contains(needle), "unexpected {needle:?} in:\n{text}");
+    }
+}
+
+fn assert_no_recovery_command(result: &Assert, format: &str) {
+    if format == "json" {
+        assert!(
+            json_error(result)["error"]
+                .get("recovery_command")
+                .is_none()
+        );
+    }
+}
+
+async fn mount_once(server: &MockServer, method: &str, path: &str, response: ResponseTemplate) {
+    server.reset().await;
+    respond_once(server, route(method, path), response).await;
+}
+
+fn checkout_error(
+    status: u16,
+    err_type: &str,
+    detail: &str,
+    context: Option<Value>,
+) -> ResponseTemplate {
+    let mut err = json!({"type": err_type, "detail": detail});
+    if let Some(context) = context {
+        err["context"] = context;
+    }
+    ResponseTemplate::new(status).set_body_json(json!({"error": err}))
+}
+
+async fn assert_single_unauthenticated_request(server: &MockServer) {
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].headers.get("x-api-key").is_none());
+    assert!(requests[0].headers.get("authorization").is_none());
+}
+
+struct StreamCreateFixture<'a> {
+    dir: &'a Path,
+    uri: String,
+    body_file: std::path::PathBuf,
+    out_index: std::cell::Cell<usize>,
+}
+
+impl<'a> StreamCreateFixture<'a> {
+    fn new(dir: &'a Path, server: &MockServer, name: &str, tokens: &[&str]) -> Self {
+        let body_file = dir.join(name);
+        std::fs::write(
+            &body_file,
+            serde_json::to_vec(&json!({"checkout_tokens": tokens})).unwrap(),
+        )
+        .unwrap();
+        Self {
+            dir,
+            uri: server.uri(),
+            body_file,
+            out_index: std::cell::Cell::new(0),
+        }
+    }
+
+    fn run(
+        &self,
+        format: &str,
+        origin: Option<&str>,
+        show_secrets: bool,
+    ) -> (Assert, Option<std::path::PathBuf>) {
+        let mut cmd = Command::from_std(human_process_at(self.dir, &self.uri));
+        cmd.args(["-o", format, "checkout", "streams", "create", "--data"])
+            .arg(format!("@{}", self.body_file.display()));
+        if let Some(origin) = origin {
+            cmd.args(["--origin", origin]);
+        }
+        let out_file = if show_secrets {
+            cmd.arg("--show-secrets");
+            None
+        } else {
+            let index = self.out_index.get() + 1;
+            self.out_index.set(index);
+            let path = self.dir.join(format!("stream-out-{index}.json"));
+            cmd.arg("--output-file").arg(&path);
+            Some(path)
+        };
+        (cmd.arg("--execute").assert(), out_file)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkout_session_origin_forbidden_guides_origin_lookup_and_redacts_token() {
+    let (server, dir) = fixture().await;
+    let session = format!("/checkout/sessions/{RESOURCE}");
+    let expected_recovery = format!("voltage checkout sessions allowed-origins {RESOURCE}");
+    let origin_err = checkout_error(
+        403,
+        "checkout_origin_forbidden",
+        &format!("Origin {WRONG_ORIGIN} is not allowed for {CHECKOUT_KEY}"),
+        Some(json!({"origin": WRONG_ORIGIN})),
+    );
+    for format in ["json", "table"] {
+        mount_once(&server, "GET", &session, origin_err.clone()).await;
+        let result = Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .env("VOLTAGE_CHECKOUT_TOKEN", CHECKOUT_KEY)
+            .args([
+                "-o",
+                format,
+                "checkout",
+                "sessions",
+                "get",
+                RESOURCE,
+                "--origin",
+                WRONG_ORIGIN,
+            ])
+            .assert()
+            .code(3);
+        let shown = stderr(&result);
+        assert!(
+            shown.contains("[REDACTED]")
+                && shown.contains("--origin")
+                && shown.contains(&expected_recovery),
+            "{shown}"
+        );
+        assert_excludes(&shown, &[CHECKOUT_KEY, "bypass", "disable"]);
+        assert_excludes(&shown, NO_ACCOUNT_HINTS);
+        if format == "json" {
+            let err = &json_error(&result)["error"];
+            assert_eq!(err["exit_code"], 3);
+            assert_eq!(err["recovery_command"], expected_recovery);
+            let hint = err["hint"].as_str().unwrap();
+            assert!(
+                hint.contains("--origin") && hint.contains(&expected_recovery),
+                "{hint}"
+            );
+        } else {
+            assert!(
+                shown.contains(&format!("next: {expected_recovery}")),
+                "{shown}"
+            );
+        }
+    }
+
+    // A non-origin 403 must not be inferred as an origin error.
+    let token_err = checkout_error(
+        403,
+        "checkout_token_forbidden",
+        "Token does not match this session",
+        None,
+    );
+    for format in ["json", "table"] {
+        mount_once(&server, "GET", &session, token_err.clone()).await;
+        let result = Command::from_std(human_process_at(dir.path(), &server.uri()))
+            .env("VOLTAGE_CHECKOUT_TOKEN", CHECKOUT_KEY)
+            .args(["-o", format, "checkout", "sessions", "get", RESOURCE])
+            .assert()
+            .code(3);
+        let shown = stderr(&result);
+        assert!(shown.contains("VOLTAGE_CHECKOUT_TOKEN"), "{shown}");
+        assert_excludes(&shown, NO_ORIGIN_OR_ACCOUNT_HINTS);
+        assert_no_recovery_command(&result, format);
+    }
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkout_streams_create_403_and_401_give_checkout_guidance_without_auth_status() {
+    let (server, dir) = fixture().await;
+    let streams = StreamCreateFixture::new(
+        dir.path(),
+        &server,
+        "stream-request.json",
+        &["vlt_co_secret_token"],
+    );
+
+    // 1. Confirmed checkout_origin_forbidden 403.
+    let origin_err = checkout_error(
+        403,
+        "checkout_origin_forbidden",
+        "Origin is not allowed",
+        Some(json!({"origin": WRONG_ORIGIN})),
+    );
+    for format in ["json", "table"] {
+        mount_once(&server, "POST", "/checkout/streams", origin_err.clone()).await;
+        let (result, _) = streams.run(format, Some(WRONG_ORIGIN), false);
+        let result = result.code(3);
+        let shown = stderr(&result);
+        assert!(
+            shown.contains("--origin") && shown.contains(ALLOWED_ORIGINS_HINT),
+            "{shown}"
+        );
+        assert_excludes(&shown, NO_ACCOUNT_HINTS);
+        assert_excludes(&shown, &["next:"]);
+        assert_no_recovery_command(&result, format);
+    }
+
+    // 2. Non-origin 403 (JSON and non-JSON) and 401 invalid_checkout_token keep token-specific
+    //    guidance without inferring an origin error or suggesting auth status.
+    for response in [
+        checkout_error(
+            403,
+            "checkout_token_forbidden",
+            "Checkout token is forbidden",
+            None,
+        ),
+        ResponseTemplate::new(403).set_body_string("<html>forbidden</html>"),
+        checkout_error(
+            401,
+            "invalid_checkout_token",
+            "Checkout token is invalid or expired",
+            None,
+        ),
+    ] {
+        for format in ["json", "table"] {
+            mount_once(&server, "POST", "/checkout/streams", response.clone()).await;
+            let (result, _) = streams.run(format, None, false);
+            let result = result.code(3);
+            let shown = stderr(&result);
+            assert!(shown.contains("checkout_tokens"), "{shown}");
+            assert_excludes(&shown, NO_ORIGIN_OR_ACCOUNT_HINTS);
+            assert_no_recovery_command(&result, format);
+        }
+    }
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkout_streams_create_redacts_echoed_checkout_tokens_in_errors_and_delivers_secret_on_success()
+ {
+    let (server, dir) = fixture().await;
+    let tok_short = "vlt_co_synthetic_alpha";
+    let tok_long = "vlt_co_synthetic_alpha_beta";
+    let streams = StreamCreateFixture::new(
+        dir.path(),
+        &server,
+        "stream-multi-token.json",
+        &["", tok_short, tok_long],
+    );
+
+    // 1. 403 checkout_origin_forbidden, 401 invalid_checkout_token, and 400 validation error
+    //    echoing multiple submitted tokens in free-text detail and nested context are redacted
+    //    in both human and JSON output, including when --show-secrets is set.
+    let cases = [
+        (
+            403,
+            3,
+            "checkout_origin_forbidden",
+            true,
+            false,
+            format!("Origin {WRONG_ORIGIN} rejected for {tok_long} and {tok_short}"),
+        ),
+        (
+            401,
+            3,
+            "invalid_checkout_token",
+            false,
+            true,
+            format!("Rejected tokens {tok_short} and {tok_long}"),
+        ),
+        (
+            400,
+            1,
+            "validation_error",
+            false,
+            false,
+            format!("Duplicate token {tok_long} conflicts with {tok_short}"),
+        ),
+    ];
+    let context = json!({
+        "origin": WRONG_ORIGIN,
+        "rejected": [{"note": format!("submitted {tok_long}")}, tok_short]
+    });
+    for (status, expected_code, err_type, expects_origin_hint, expects_token_hint, detail) in cases
+    {
+        let response = checkout_error(status, err_type, &detail, Some(context.clone()));
+        for format in ["json", "table"] {
+            for show_secrets in [false, true] {
+                mount_once(&server, "POST", "/checkout/streams", response.clone()).await;
+                let (result, _) = streams.run(format, Some(WRONG_ORIGIN), show_secrets);
+                let result = result.code(expected_code);
+                let shown = stderr(&result);
+                assert_excludes(&shown, &[tok_short, tok_long, "_beta"]);
+                assert_excludes(&shown, NO_ACCOUNT_HINTS);
+                assert!(shown.contains("[REDACTED]"), "{shown}");
+                if expects_origin_hint {
+                    assert!(
+                        shown.contains("--origin") && shown.contains(ALLOWED_ORIGINS_HINT),
+                        "{shown}"
+                    );
+                }
+                if expects_token_hint {
+                    assert!(shown.contains("checkout_tokens"), "{shown}");
+                }
+                if format == "json" {
+                    let err = &json_error(&result)["error"];
+                    assert_eq!(err["exit_code"], expected_code);
+                    assert!(err["message"].as_str().unwrap().contains("[REDACTED]"));
+                    let ctx = &err["detail"]["data"]["error"]["context"];
+                    assert_eq!(ctx["origin"], WRONG_ORIGIN);
+                    assert_eq!(ctx["rejected"][0]["note"], "submitted [REDACTED]");
+                    assert_eq!(ctx["rejected"][1], "[REDACTED]");
+                }
+                assert_single_unauthenticated_request(&server).await;
+            }
+        }
+    }
+
+    // 2. Successful stream creation still sends no account auth and delivers the one-time
+    //    stream token unredacted via --show-secrets and --output-file.
+    let stream_secret = "vlt_st_delivered_secret";
+    let ok_response =
+        ok(json!({"stream_token": stream_secret, "expires_at": "2027-01-01T04:00:00Z"}));
+    mount_once(&server, "POST", "/checkout/streams", ok_response.clone()).await;
+    let (shown_ok, _) = streams.run("json", None, true);
+    assert_eq!(
+        json_stdout(&shown_ok.success())["data"]["stream_token"],
+        stream_secret
+    );
+    assert_single_unauthenticated_request(&server).await;
+
+    mount_once(&server, "POST", "/checkout/streams", ok_response).await;
+    let (file_ok, out_file) = streams.run("json", None, false);
+    file_ok.success();
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(out_file.unwrap()).unwrap()).unwrap();
+    assert_eq!(written["data"]["stream_token"], stream_secret);
+    assert_single_unauthenticated_request(&server).await;
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkout_events_watch_rejections_classify_origin_and_token_without_echoing_body() {
+    let (server, dir) = fixture().await;
+    let cases = [
+        (
+            403,
+            checkout_error(
+                403,
+                "checkout_origin_forbidden",
+                &format!("raw-origin-body {STREAM_SECRET}"),
+                Some(json!({"origin": WRONG_ORIGIN})),
+            ),
+            "raw-origin-body",
+            true,
+        ),
+        (
+            403,
+            checkout_error(
+                403,
+                "access_rights",
+                &format!("raw-403-body {STREAM_SECRET}"),
+                None,
+            ),
+            "raw-403-body",
+            false,
+        ),
+        (
+            403,
+            ResponseTemplate::new(403).set_body_string(format!("raw-html-403 {STREAM_SECRET}")),
+            "raw-html-403",
+            false,
+        ),
+        (
+            401,
+            checkout_error(
+                401,
+                "invalid_stream_token",
+                &format!("raw-401-body {STREAM_SECRET}"),
+                None,
+            ),
+            "raw-401-body",
+            false,
+        ),
+    ];
+
+    for (status, body, marker, is_origin_error) in cases {
+        for format in ["json", "table"] {
+            mount_once(&server, "GET", "/checkout/events", body.clone()).await;
+            let mut cmd = Command::from_std(human_process_at(dir.path(), &server.uri()));
+            cmd.env("VOLTAGE_STREAM_TOKEN", STREAM_SECRET)
+                .args(["-o", format, "checkout", "events", "watch"]);
+            if is_origin_error {
+                cmd.args(["--origin", WRONG_ORIGIN]);
+            }
+            let result = cmd.assert().code(3);
+            let shown = stderr(&result);
+            assert!(
+                shown.contains(&format!("Event stream returned HTTP {status}")),
+                "{shown}"
+            );
+            assert_excludes(&shown, &[marker, STREAM_SECRET]);
+            if is_origin_error {
+                assert!(
+                    shown.contains("--origin") && shown.contains(ALLOWED_ORIGINS_HINT),
+                    "{shown}"
+                );
+                assert_excludes(&shown, NO_ACCOUNT_HINTS);
+                assert_excludes(&shown, &["next:"]);
+            } else {
+                assert!(shown.contains("VOLTAGE_STREAM_TOKEN"), "{shown}");
+                assert_excludes(&shown, NO_ORIGIN_OR_ACCOUNT_HINTS);
+            }
+            if format == "json" {
+                let err = &json_error(&result)["error"];
+                assert!(err["detail"].is_null(), "{err}");
+                assert!(err.get("recovery_command").is_none(), "{err}");
+            }
+        }
+    }
+    server.verify().await;
+}
+
+/// Accept one loopback HTTP connection with bounded deadlines and verify complete headers.
+async fn accept_http_headers(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    use tokio::io::AsyncReadExt;
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("accept timed out")
+        .unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf))
+            .await
+            .expect("header read timed out")
+            .unwrap();
+        assert!(n > 0, "peer closed before completing HTTP headers");
+        request.extend_from_slice(&buf[..n]);
+    }
+    socket
+}
+
+enum SsePeerClose {
+    HoldUntilExit,
+    DropAfterPayload,
+    ShutdownAfterPayload,
+}
+
+async fn watch_checkout_events_peer(
+    format: &str,
+    timeout: &str,
+    payload: Option<String>,
+    close: SsePeerClose,
+) -> std::process::Output {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let peer = tokio::spawn(async move {
+        let mut socket = accept_http_headers(&listener).await;
+        if let Some(payload) = payload {
+            socket.write_all(payload.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+        }
+        match close {
+            SsePeerClose::HoldUntilExit => {
+                let _ = tokio::time::timeout(Duration::from_secs(5), release_rx).await;
+            }
+            SsePeerClose::DropAfterPayload => drop(socket),
+            SsePeerClose::ShutdownAfterPayload => socket.shutdown().await.unwrap(),
+        }
+    });
+    let dir = private_tempdir();
+    let (dir_path, format, timeout) = (
+        dir.path().to_path_buf(),
+        format.to_owned(),
+        timeout.to_owned(),
+    );
+    let output = tokio::task::spawn_blocking(move || {
+        human_process_at(&dir_path, &format!("http://{address}"))
+            .env("VOLTAGE_STREAM_TOKEN", STREAM_SECRET)
+            .args([
+                "-o",
+                &format,
+                "--timeout",
+                &timeout,
+                "checkout",
+                "events",
+                "watch",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let _ = release_tx.send(());
+    peer.await.unwrap();
+    output
+}
+
+fn assert_snapshot_ndjson(out: &str) {
+    let line = out.lines().next().expect("missing snapshot NDJSON line");
+    let envelope: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(envelope["outcome"], "event");
+    assert_eq!(envelope["event"], "snapshot");
+    assert_eq!(envelope["data"]["status"], "pending");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checkout_events_watch_distinguishes_watch_timeout_from_disconnect_and_completion() {
+    let snapshot_event = "event: snapshot\ndata: {\"status\":\"pending\"}\n\n";
+    let chunked_snapshot = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{snapshot_event}\r\n",
+        snapshot_event.len()
+    );
+
+    // 1. Snapshot emitted, then --timeout reached => exit 5, clear timeout, no voltage context.
+    for format in ["ndjson", "table"] {
+        let output = watch_checkout_events_peer(
+            format,
+            "1",
+            Some(chunked_snapshot.clone()),
+            SsePeerClose::HoldUntilExit,
+        )
+        .await;
+        let err_text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(5), "{err_text}");
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(out.contains("pending"), "{out}");
+        if format == "ndjson" {
+            assert_snapshot_ndjson(&out);
+            let err: Value = serde_json::from_str(err_text.trim()).unwrap();
+            assert_eq!(err["error"]["exit_code"], 5);
+            assert!(err["error"].get("recovery_command").is_none(), "{err}");
+        } else {
+            assert!(out.contains("event"), "{out}");
+        }
+        assert!(
+            err_text.contains("Checkout event stream watch timed out")
+                && err_text.contains("--timeout"),
+            "{err_text}"
+        );
+        assert_excludes(
+            &err_text,
+            &["Checkout stream disconnected", "next:", STREAM_SECRET],
+        );
+        assert_excludes(&err_text, NO_ACCOUNT_HINTS);
+    }
+
+    // 2. Snapshot emitted, then abrupt TCP disconnect (incomplete chunked stream) => exit 4.
+    let output = watch_checkout_events_peer(
+        "ndjson",
+        "10",
+        Some(chunked_snapshot),
+        SsePeerClose::DropAfterPayload,
+    )
+    .await;
+    let err_text = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{err_text}");
+    assert_snapshot_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        err_text.contains("Checkout stream disconnected"),
+        "{err_text}"
+    );
+    assert_excludes(&err_text, &["timed out", STREAM_SECRET]);
+
+    // 3. Snapshot emitted, then clean stream close => exit 0.
+    let closed_body = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{snapshot_event}"
+    );
+    let output = watch_checkout_events_peer(
+        "ndjson",
+        "10",
+        Some(closed_body),
+        SsePeerClose::ShutdownAfterPayload,
+    )
+    .await;
+    let err_text = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{err_text}");
+    assert_snapshot_ndjson(String::from_utf8_lossy(&output.stdout).trim());
+
+    // 4. Preconnection timeout before HTTP headers arrive stays transport exit 4.
+    let output = watch_checkout_events_peer("json", "1", None, SsePeerClose::HoldUntilExit).await;
+    let err_text = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{err_text}");
+    assert!(
+        err_text.contains("Opening the checkout event stream failed: no response within --timeout"),
+        "{err_text}"
+    );
+    assert_excludes(&err_text, &[STREAM_SECRET]);
+}
+
 // ---------------------------------------------------------------------------------------
 // Interactive scope pickers
 // ---------------------------------------------------------------------------------------

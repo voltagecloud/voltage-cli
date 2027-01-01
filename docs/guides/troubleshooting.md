@@ -22,7 +22,7 @@ The request got no response. The message says why: no response within `--timeout
 
 ### Exit code 5
 
-A wait or paging deadline passed. A pending payment is not failed: keep watching it with `voltage payments get PAYMENT_ID --profile prod --wait completed`, or pass a longer `--timeout`.
+A wait, watch, or paging deadline passed. A pending payment is not failed: keep watching it with `voltage payments get PAYMENT_ID --profile prod --wait completed`, or pass a longer `--timeout`. For `checkout events watch`, events emitted before `--timeout` remain on stdout; pass a larger `--timeout` to keep watching.
 
 ### Exit code 6
 
@@ -91,6 +91,8 @@ hint: The API key came from VOLTAGE_API_KEY and the organization from VOLTAGE_OR
 ```
 
 With `--json`, `error.detail.credential_sources` holds the same sources, as `{"credential": "environment", "organization": "environment"}`. The credential is always `environment`. The organization is `environment` for `VOLTAGE_ORGANIZATION_ID`, `flag` for `--org`, and `unset` when neither supplies it.
+
+For checkout commands (`checkout sessions get`, `checkout streams create`, and `checkout events watch`), a confirmed `checkout_origin_forbidden` points to `--origin` and `voltage checkout sessions allowed-origins`. Other checkout 403 responses point to the checkout token source (`--token-file`, `VOLTAGE_CHECKOUT_TOKEN`, `VOLTAGE_STREAM_TOKEN`, or `checkout_tokens` in the request body) and never fall back to the account credential.
 
 ### Cannot read OS credential store
 

@@ -159,8 +159,10 @@ impl ErrorDetail {
 #[derive(Debug)]
 pub(crate) enum Recovery {
     Automatic,
+    None,
     VerifySubmission,
     JournalLookup(Box<ResourceLookup>),
+    CheckoutAllowedOrigins(Uuid),
     CheckCredential,
     CheckScope,
     CheckTokenSource,
