@@ -218,6 +218,16 @@ fn environment_key_hint(organization: Source) -> String {
     )
 }
 
+/// Nonempty checkout session tokens submitted in a `checkout streams create` request body.
+fn checkout_stream_create_tokens(body: Option<&Value>) -> impl Iterator<Item = &str> {
+    body.and_then(|value| value.get("checkout_tokens"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|token| !token.is_empty())
+}
+
 /// A checkout credential from `--token-file`, else from `variable`.
 async fn checkout_token(invocation: &ApiInvocation, variable: &str) -> Result<Secret> {
     if let Some(source) = &invocation.token_file {
@@ -286,6 +296,18 @@ impl Api {
         self.authorization.secrets()
     }
 
+    /// Secrets to scrub from API error payloads. Stream creation submits checkout session
+    /// tokens in the request body rather than in an auth header, so include every nonempty
+    /// submitted token here without changing request auth or successful secret delivery.
+    fn error_secrets<'a>(&'a self, request_body: Option<&'a Value>) -> Vec<&'a str> {
+        let mut secrets = self.secrets();
+        if matches!(self.authorization, Authorization::CheckoutStreamCreate) {
+            secrets.extend(checkout_stream_create_tokens(request_body));
+            secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        }
+        secrets
+    }
+
     fn request(
         &self,
         method: reqwest::Method,
@@ -324,7 +346,7 @@ impl Api {
         method: Method,
         path: &str,
         query: &[(String, String)],
-        body: Option<&Value>,
+        request_body: Option<&Value>,
     ) -> Result<Response> {
         let read_only = method.is_read_only();
         let _progress = self.terminal.progress(if read_only {
@@ -333,7 +355,7 @@ impl Api {
             "Submitting request..."
         });
         let response = self
-            .request(method.into(), path, query, body)
+            .request(method.into(), path, query, request_body)
             .send()
             .await
             .map_err(|error| {
@@ -435,7 +457,7 @@ impl Api {
                     data: body,
                     credential_sources: self.authorization.credential_sources(rejected_as),
                 })
-                .redacted(&self.secrets()));
+                .redacted(&self.error_secrets(request_body)));
         }
         Ok(Response {
             status,
@@ -2368,6 +2390,58 @@ mod tests {
             api(Authorization::CheckoutStreamCreate)
                 .secrets()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn stream_create_error_secrets_include_only_nonempty_submitted_checkout_tokens() {
+        let api = |authorization| Api {
+            client: reqwest::Client::new(),
+            base: "https://example.test".into(),
+            authorization,
+            origin: None,
+            terminal: Terminal::new(true, true),
+        };
+        let body = json!({
+            "checkout_tokens": [
+                "",
+                "vlt_co_short",
+                123,
+                null,
+                "vlt_co_short_extended",
+                {"nested": "ignored"}
+            ]
+        });
+        let stream_create = api(Authorization::CheckoutStreamCreate);
+        assert!(stream_create.secrets().is_empty());
+        assert_eq!(
+            stream_create.error_secrets(Some(&body)),
+            vec!["vlt_co_short_extended", "vlt_co_short"]
+        );
+        assert!(stream_create.error_secrets(None).is_empty());
+        assert!(
+            stream_create
+                .error_secrets(Some(&json!({"checkout_tokens": "not-an-array"})))
+                .is_empty()
+        );
+        assert!(
+            stream_create
+                .error_secrets(Some(&json!(["not-an-object"])))
+                .is_empty()
+        );
+        // Non-stream-create operations never treat body.checkout_tokens as auth secrets.
+        assert!(
+            api(Authorization::None)
+                .error_secrets(Some(&body))
+                .is_empty()
+        );
+        assert_eq!(
+            api(Authorization::Account(
+                ApiCredential::ApiKey(Secret::new("acct-key".into())),
+                None
+            ))
+            .error_secrets(Some(&body)),
+            vec!["acct-key"]
         );
     }
 

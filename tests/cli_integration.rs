@@ -6047,6 +6047,177 @@ async fn checkout_streams_create_403_and_401_give_checkout_guidance_without_auth
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn checkout_streams_create_redacts_echoed_checkout_tokens_in_errors_and_delivers_secret_on_success()
+ {
+    let (server, dir) = fixture().await;
+    let tok_short = "vlt_co_synthetic_alpha";
+    let tok_long = "vlt_co_synthetic_alpha_beta";
+    let body_file = dir.path().join("stream-multi-token.json");
+    std::fs::write(
+        &body_file,
+        serde_json::to_vec(&json!({
+            "checkout_tokens": ["", tok_short, tok_long]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut out_index = 0usize;
+    let mut next_out = || {
+        out_index += 1;
+        dir.path()
+            .join(format!("stream-redact-out-{out_index}.json"))
+    };
+
+    // 1. 403 checkout_origin_forbidden, 401 invalid_checkout_token, and 400 validation error
+    //    echoing multiple submitted tokens in free-text detail and nested context are redacted
+    //    in both human and JSON output, including when --show-secrets is set.
+    let cases = [
+        (
+            403,
+            3,
+            "checkout_origin_forbidden",
+            true,
+            false,
+            format!("Origin https://wrong.example.test rejected for {tok_long} and {tok_short}"),
+        ),
+        (
+            401,
+            3,
+            "invalid_checkout_token",
+            false,
+            true,
+            format!("Rejected tokens {tok_short} and {tok_long}"),
+        ),
+        (
+            400,
+            1,
+            "validation_error",
+            false,
+            false,
+            format!("Duplicate token {tok_long} conflicts with {tok_short}"),
+        ),
+    ];
+    for (status, expected_code, err_type, expects_origin_hint, expects_token_hint, detail) in cases
+    {
+        for format in ["json", "table"] {
+            for show_secrets in [false, true] {
+                server.reset().await;
+                respond_once(
+                    &server,
+                    route("POST", "/checkout/streams"),
+                    ResponseTemplate::new(status).set_body_json(json!({
+                        "error": {
+                            "type": err_type,
+                            "detail": detail,
+                            "context": {
+                                "origin": "https://wrong.example.test",
+                                "rejected": [
+                                    {"note": format!("submitted {tok_long}")},
+                                    tok_short
+                                ]
+                            }
+                        }
+                    })),
+                )
+                .await;
+                let mut cmd = Command::from_std(human_process_at(dir.path(), &server.uri()));
+                cmd.args(["-o", format, "checkout", "streams", "create", "--data"])
+                    .arg(format!("@{}", body_file.display()))
+                    .args(["--origin", "https://wrong.example.test"]);
+                if show_secrets {
+                    cmd.arg("--show-secrets");
+                } else {
+                    cmd.arg("--output-file").arg(next_out());
+                }
+                let result = cmd.arg("--execute").assert().code(expected_code);
+                let shown = stderr(&result);
+                for leaked in [tok_short, tok_long, "_beta"] {
+                    assert!(!shown.contains(leaked), "leaked {leaked:?} in:\n{shown}");
+                }
+                assert!(shown.contains("[REDACTED]"), "{shown}");
+                if expects_origin_hint {
+                    assert!(
+                        shown.contains("--origin")
+                            && shown
+                                .contains("voltage checkout sessions allowed-origins SESSION_ID"),
+                        "{shown}"
+                    );
+                }
+                if expects_token_hint {
+                    assert!(shown.contains("checkout_tokens"), "{shown}");
+                }
+                for forbidden in ["voltage auth status", "voltage context"] {
+                    assert!(!shown.contains(forbidden), "{shown}");
+                }
+                if format == "json" {
+                    let err = &json_error(&result)["error"];
+                    assert_eq!(err["exit_code"], expected_code);
+                    let message = err["message"].as_str().unwrap();
+                    assert!(message.contains("[REDACTED]"), "{message}");
+                    let ctx = &err["detail"]["data"]["error"]["context"];
+                    assert_eq!(ctx["origin"], "https://wrong.example.test");
+                    assert_eq!(ctx["rejected"][0]["note"], "submitted [REDACTED]");
+                    assert_eq!(ctx["rejected"][1], "[REDACTED]");
+                }
+                let requests = server.received_requests().await.unwrap();
+                assert_eq!(requests.len(), 1);
+                assert!(requests[0].headers.get("x-api-key").is_none());
+                assert!(requests[0].headers.get("authorization").is_none());
+            }
+        }
+    }
+
+    // 2. Successful stream creation still sends no account auth and delivers the one-time
+    //    stream token unredacted via --show-secrets and --output-file.
+    let stream_secret = "vlt_st_delivered_secret";
+    server.reset().await;
+    respond_once(
+        &server,
+        route("POST", "/checkout/streams"),
+        ok(json!({"stream_token": stream_secret, "expires_at": "2027-01-01T04:00:00Z"})),
+    )
+    .await;
+    let shown_ok = Command::from_std(human_process_at(dir.path(), &server.uri()))
+        .args(["-o", "json", "checkout", "streams", "create", "--data"])
+        .arg(format!("@{}", body_file.display()))
+        .args(["--show-secrets", "--execute"])
+        .assert()
+        .success();
+    assert_eq!(
+        json_stdout(&shown_ok)["data"]["stream_token"],
+        stream_secret
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].headers.get("x-api-key").is_none());
+    assert!(requests[0].headers.get("authorization").is_none());
+
+    let out_file = next_out();
+    server.reset().await;
+    respond_once(
+        &server,
+        route("POST", "/checkout/streams"),
+        ok(json!({"stream_token": stream_secret, "expires_at": "2027-01-01T04:00:00Z"})),
+    )
+    .await;
+    Command::from_std(human_process_at(dir.path(), &server.uri()))
+        .args(["-o", "json", "checkout", "streams", "create", "--data"])
+        .arg(format!("@{}", body_file.display()))
+        .arg("--output-file")
+        .arg(&out_file)
+        .arg("--execute")
+        .assert()
+        .success();
+    let written: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
+    assert_eq!(written["data"]["stream_token"], stream_secret);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].headers.get("x-api-key").is_none());
+    assert!(requests[0].headers.get("authorization").is_none());
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn checkout_events_watch_rejections_classify_origin_and_token_without_echoing_body() {
     let (server, dir) = fixture().await;
     let secret = "private-stream-token";
