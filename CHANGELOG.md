@@ -4,7 +4,7 @@ User-visible changes to `voltage`, newest first. Each pull request that changes 
 
 ## Unreleased
 
-Version 0.4.0 will release these changes. Its date is set when it ships.
+## 0.4.0 - 2027-01-04
 
 ### Output
 
@@ -15,13 +15,14 @@ Version 0.4.0 will release these changes. Its date is set when it ships.
 
 - Recoverable errors now suggest a single read-only command on stderr. Machine errors include the same optional `error.recovery_command`. Payment lookups use the original ID even when the submission outcome is unknown.
 - Payment conflicts point to the original payment and scope. Checkout token read errors explain how to fix the input. Parse errors honor clustered output flags such as `-qojson`.
-- Confirmed `checkout_origin_forbidden` (HTTP 403) errors on `checkout sessions get`, `checkout streams create`, and `checkout events watch` now guide users to `--origin` and `voltage checkout sessions allowed-origins`; `checkout sessions get` suggests the read-only `voltage checkout sessions allowed-origins SESSION_ID` recovery command.
-- `checkout streams create` 401 and 403 rejections now give checkout-specific token guidance and omit `recovery_command` instead of falling back to `voltage auth status`.
-- `checkout events watch` now exits 5 with a timeout message (and no `voltage context` recovery command) when `--timeout` elapses after connecting, keeping exit 4 for real disconnects and preconnection failures.
+- Confirmed `checkout_origin_forbidden` (HTTP 403) errors on `checkout sessions get`, `checkout streams create`, and `checkout events watch` now guide users to `--origin` and `voltage checkout sessions allowed-origins`; `checkout sessions get` suggests the read-only `voltage checkout sessions allowed-origins SESSION_ID` recovery command (#193).
+- `checkout streams create` 401 and 403 rejections now give checkout-specific token guidance and omit `recovery_command` instead of falling back to `voltage auth status` (#193).
+- `checkout events watch` now exits 5 with a timeout message (and no `voltage context` recovery command) when `--timeout` elapses after connecting, keeping exit 4 for real disconnects and preconnection failures (#193).
 
 ### Security
 
-- Update `rustix` to 1.1.6, `zbus` to 5.19.2, `zvariant` to 5.15.2, and `serde` to 1.0.230, addressing RUSTSEC-2026-0486, RUSTSEC-2026-0724, RUSTSEC-2026-0740, and RUSTSEC-2026-0741 and refreshing locked dependencies.
+- Update `rustix` to 1.1.6, `zbus` and `zbus_macros` to 5.19.3, `zvariant` to 5.15.2, and `serde` to 1.0.230, addressing RUSTSEC-2026-0486, RUSTSEC-2026-0724, RUSTSEC-2026-0740, RUSTSEC-2026-0741, and RUSTSEC-2026-0752 (#191) and refreshing locked dependencies.
+- Redact submitted `checkout_tokens` from `checkout streams create` error responses (#193).
 
 ### Other changes
 
